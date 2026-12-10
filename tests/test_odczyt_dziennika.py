@@ -4,6 +4,8 @@ backtest/odczyt_dziennika_stale.py (μ, σ nóg). Repo git syntetyczne — wzorz
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
 import re
@@ -458,6 +460,494 @@ def test_main_text_json_and_errors(tmp_path, capsys):
     assert "BŁĄD: ValueError" in capsys.readouterr().err
     norepo = _repo(tmp_path / "b", FILES, ref=False)
     assert od.main(["--repo", str(norepo)]) == 1
+
+
+# ------------------------------------------------------------------ dodatki opisowe (2026-12-10)
+# (A) dzień startu pokazany osobno; (B) k ogłoszone na jutro a k użyte w wyniku. Dane sztuczne.
+
+SIG_HEAD = "as_of,component,phase,formed,today,symbol,sign,weight,k,exposure,margin"
+TREND_ROWS = 3  # wiersze trendu jednego dnia ogłoszenia (fazy) — wszystkie niosą to samo k
+K_ZERO = {"equal": 0, "different": 0, "no_announcement": 0, "inconsistent": 0, "unreadable": 0}
+# klucze odczytu sprzed dodatków — żaden nie może zależeć od dodatków
+CORE = (
+    "v",
+    "as_of",
+    "window",
+    "status",
+    "warnings",
+    "plan",
+    "runs",
+    "log_unparsed",
+    "mechanics",
+    "vol_band",
+    "legs",
+    "carry",
+)
+ADDED = ("start_day", "k_announced_vs_used")
+
+
+def _kt(i: int) -> float:  # k trendu dnia wyniku i; 1/9 nie ma skończonego zapisu dziesiętnego
+    return 1.0 + (i % 7) / 9
+
+
+def _kc(i: int) -> float:  # k premii dnia wyniku i
+    return 0.3 + (i % 5) / 11
+
+
+K_OF = {"trend": _kt, "coinbase": _kc}
+
+
+def _day(i: int) -> str:
+    return (START + timedelta(days=i)).isoformat()
+
+
+def _journal_k(
+    n_days: int, used: dict | None = None, announced: dict | None = None, skip=(), first_row=None
+) -> dict[str, str]:
+    """Dziennik jak `_journal` (te same zwroty, log i X1), ale k jest inne każdego dnia i zapisane
+    pełną liczbą (`repr`, tak jak `to_csv` bez `float_format`), a ogłoszenia mają układ kolumn
+    nocnego przebiegu: TREND_ROWS wierszy trendu i 1 wiersz premii na dzień.
+
+    Ogłoszenie z dnia D niesie k dnia wyniku D + 1; i = indeks dnia wyniku (0 = 24.09).
+    `used` {(i, kolumna): tekst} — podmienia k zapisane w wyniku dnia i;
+    `announced` {(i, składowa, nr wiersza): tekst} — podmienia k w jednym wierszu ogłoszenia
+    NA dzień i;
+    `skip` {(i, składowa)} — ogłoszenia tej składowej na dzień i nie ma;
+    `first_row` (r_trend, r_coinbase, r_port) — inne zwroty dnia startu.
+    """
+    used, announced = used or {}, announced or {}
+    res = ["date,r_trend,r_coinbase,k_trend,k_coinbase,r_port,equity,drawdown"]
+    for i in range(n_days):
+        rt, rc, rp = first_row if (i == 0 and first_row) else (_rt(i), _rc(i), _rp(i))
+        kt = used.get((i, "k_trend"), repr(_kt(i)))
+        kc = used.get((i, "k_coinbase"), repr(_kc(i)))
+        res.append(f"{_day(i)},{rt},{rc},{kt},{kc},{rp},1.0,0.0")
+    sig = [SIG_HEAD]
+    for i in range(n_days + 1):  # ogłoszenia z dni 23.09 … ostatni dzień wyniku
+        a = _day(i - 1)
+        rows = [
+            ("trend", j, f"SYN{j}USDT", 0.2 / TREND_ROWS, 0.1 / TREND_ROWS)
+            for j in range(TREND_ROWS)
+        ]
+        rows.append(("coinbase", 0, "SYNBUSDT", 0.3, 0.12))
+        for comp, j, sym, exposure, margin in rows:
+            if (i, comp) in skip:
+                continue
+            k = announced.get((i, comp, j), repr(K_OF[comp](i)))
+            sig.append(f"{a},{comp},{j},{a},True,{sym},1,0.1,{k},{exposure},{margin}")
+    return {
+        **_journal(n_days),
+        "wyniki.csv": "\n".join(res) + "\n",
+        "sygnaly.csv": "\n".join(sig) + "\n",
+    }
+
+
+def _repo_k(tmp_path: Path, n_days: int, **kw) -> str:
+    """Repo z dziennikiem `_journal_k` i commitem „Dziennik: przebieg <dzień po ostatnim wyniku>”."""
+    repo = _repo(tmp_path, _journal_k(n_days, **kw))
+    _git(repo, "commit", "-q", "--amend", "-m", f"Dziennik: przebieg {_day(n_days)} (host1)")
+    _git(repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+    return str(repo)
+
+
+def _csv(text: str) -> list[dict]:
+    """Wiersze pliku CSV tak, jak czyta je skrypt odczytu (teksty, bez zamiany na liczby)."""
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def _sig(day: str, comp: str, k, rows: int = 1) -> list[dict]:
+    return [{"as_of": day, "component": comp, "k": k} for _ in range(rows)]
+
+
+def _res(day: str, kt, kc) -> dict:
+    return {"date": day, "k_trend": kt, "k_coinbase": kc}
+
+
+def _where(i: int, comp: str) -> dict:
+    """Wskazanie pary w raporcie: dzień wyniku i, dzień ogłoszenia i − 1, składowa i jej kolumna."""
+    column = {"trend": "k_trend", "coinbase": "k_coinbase"}[comp]
+    return {"date": _day(i), "as_of": _day(i - 1), "component": comp, "column": column}
+
+
+@needs_git
+def test_k_check_agrees_on_consistent_journal(tmp_path):
+    rep = od.reading(_repo_k(tmp_path, 30), now=_now(30))
+    chk = rep["k_announced_vs_used"]
+    assert chk["pairs"] == 60 and chk["counts"] == {**K_ZERO, "equal": 60}
+    assert chk["columns"] == {"trend": "k_trend", "coinbase": "k_coinbase"}
+    assert chk["different"] == [] and chk["no_announcement"] == [] and chk["unreadable"] == []
+    assert chk["inconsistent_announcements"] == [] and chk["max_abs_diff"] is None
+    # opis, nie kryterium: blok nie ma pola werdyktu ani statusu
+    assert not {"ok", "status", "verdict", "crossed", "binding"} & set(chk)
+    txt = od.render(rep)
+    assert "Mnożnik k — wynik opisowo, bez werdyktu i bez progu" in txt
+    assert "porównań 60 (wiersz wyniku × składowa): zgodne 60, różnica 0, brak ogłoszenia 0" in txt
+    assert "różnica — " not in txt and "brak ogłoszenia — " not in txt
+    # dziennik ze stałym k (układ kolumn starszych testów) — też pełna zgodność
+    const = od.reading(str(_repo(tmp_path / "b", _journal(10))), now=_now(10))
+    assert const["k_announced_vs_used"]["counts"] == {**K_ZERO, "equal": 20}
+
+
+@needs_git
+def test_k_gap_names_day_and_component(tmp_path):
+    """Luka: k w wyniku dnia inne niż ogłoszone dzień wcześniej → raport wskazuje dzień i składową."""
+    ulp = math.nextafter(_kt(5), 2.0)  # najmniejsza możliwa zmiana liczby
+    used = {
+        (17, "k_coinbase"): repr(_kc(17) + 0.125),
+        (5, "k_trend"): repr(ulp),
+        (3, "k_trend"): "1.50",  # inny tekst, ta sama liczba co „1.5” i „1.500” w ogłoszeniu
+    }
+    announced = {(3, "trend", 0): "1.5", (3, "trend", 1): "1.5", (3, "trend", 2): "1.500"}
+    rep = od.reading(_repo_k(tmp_path, 30, used=used, announced=announced), now=_now(30))
+    chk = rep["k_announced_vs_used"]
+    assert chk["counts"] == {**K_ZERO, "equal": 58, "different": 2}
+    tiny, gap = chk["different"]  # w kolejności dni wyniku
+    assert tiny == {**_where(5, "trend"), "announced": _kt(5), "used": ulp, "diff": ulp - _kt(5)}
+    assert 0 < tiny["diff"] < 1e-15
+    assert (gap["date"], gap["as_of"]) == ("2026-10-11", "2026-10-10")
+    assert (gap["component"], gap["column"]) == ("coinbase", "k_coinbase")
+    assert gap["announced"] == _kc(17) and gap["used"] == _kc(17) + 0.125
+    assert gap["diff"] == pytest.approx(0.125) and chk["max_abs_diff"] == pytest.approx(0.125)
+    txt = od.render(rep)
+    assert "zgodne 58, różnica 2, brak ogłoszenia 0" in txt
+    assert (
+        f"różnica — 2026-10-11 coinbase (k_coinbase): ogłoszone {_kc(17)!r} (dnia 2026-10-10)"
+        in txt
+    )
+    assert f"różnica — {_day(5)} trend (k_trend)" in txt
+    assert "Raport wskazuje dzień i składową; przyczyny nie ocenia." in txt
+    # różnica w k nie jest kryterium: mechanika (w tym 2 — spójność) zostaje spełniona
+    assert rep["mechanics"]["2_spojnosc"]["ok"]
+    assert not any("UWAGA" in ln or "obalona" in ln for ln in od._render_k(chk))
+
+
+@needs_git
+def test_k_manually_changed_old_announcement_is_reported(tmp_path):
+    # 01.10: jeden z trzech wierszy trendu → ogłoszenie niespójne; 13.10: jedyny wiersz premii →
+    # zwykła różnica; 23.10: ostatni dzień ogłoszeń, wyniku następnego dnia jeszcze nie ma
+    announced = {(8, "trend", 1): "1.0625", (20, "coinbase", 0): "0.75", (30, "trend", 0): "1.9"}
+    rep = od.reading(_repo_k(tmp_path, 30, announced=announced), now=_now(30))
+    chk = rep["k_announced_vs_used"]
+    assert chk["counts"] == {**K_ZERO, "equal": 58, "different": 1, "inconsistent": 1}
+    assert _where(20, "coinbase")["date"] == "2026-10-14"
+    assert chk["different"] == [
+        {**_where(20, "coinbase"), "announced": 0.75, "used": _kc(20), "diff": _kc(20) - 0.75}
+    ]
+    assert chk["inconsistent_announcements"] == [
+        {
+            "as_of": "2026-10-01",
+            "component": "trend",
+            "column": "k_trend",
+            "values": [{"k": 1.0625, "rows": 1}, {"k": _kt(8), "rows": 2}],
+            "result_day": "2026-10-02",
+            "has_result": True,
+        },
+        {
+            "as_of": "2026-10-23",
+            "component": "trend",
+            "column": "k_trend",
+            "values": [{"k": _kt(30), "rows": 2}, {"k": 1.9, "rows": 1}],
+            "result_day": "2026-10-24",
+            "has_result": False,
+        },
+    ]
+    txt = od.render(rep)
+    assert "różnica 1, brak ogłoszenia 0, ogłoszenie niespójne 1, nieczytelne 0" in txt
+    assert (
+        f"ogłoszenie niespójne — 2026-10-01 trend: k 1.0625 w 1 wierszu, k {_kt(8)!r} w 2 wierszach"
+        in txt
+    )
+    assert "k wyniku dnia 2026-10-02 bez porównania" in txt
+    assert "ogłoszenie niespójne — 2026-10-23 trend" in txt and "nie ma w migawce" in txt
+    assert "różnica — 2026-10-14 coinbase (k_coinbase): ogłoszone 0.75 (dnia 2026-10-13)" in txt
+
+
+@needs_git
+def test_k_day_without_announcement_is_not_a_difference(tmp_path):
+    skip = {(0, "coinbase"), (12, "trend"), (12, "coinbase")}
+    rep = od.reading(_repo_k(tmp_path, 30, skip=skip), now=_now(30))
+    chk = rep["k_announced_vs_used"]
+    assert chk["counts"] == {**K_ZERO, "equal": 57, "no_announcement": 3}
+    assert chk["different"] == [] and chk["max_abs_diff"] is None
+    assert _where(0, "coinbase") == {
+        "date": "2026-09-24",
+        "as_of": "2026-09-23",
+        "component": "coinbase",
+        "column": "k_coinbase",
+    }
+    assert chk["no_announcement"] == [
+        _where(0, "coinbase"),
+        _where(12, "trend"),
+        _where(12, "coinbase"),
+    ]
+    txt = od.render(rep)
+    assert "różnica 0, brak ogłoszenia 3" in txt and "różnica — " not in txt
+    assert (
+        "brak ogłoszenia — 2026-10-06 trend (k_trend): brak wierszy tej składowej z dnia 2026-10-05"
+        in txt
+    )
+    assert not any("niezgodn" in ln for ln in od._render_k(chk))
+
+
+def test_k_check_pure_edge_cases():
+    """Czysta funkcja: wartości nieczytelne, obcięcie `as_of`, składowe spoza R1, długie listy."""
+    signals = (
+        _sig("2026-09-23", "trend", "1.25", rows=2)
+        + _sig("2026-09-23", "coinbase", "nan")  # ogłoszone k nie jest liczbą
+        + _sig("2026-09-23", "x1", "9.0")  # składowa spoza R1 — pomijana
+        + _sig("2026-09-24", "trend", "1.25")
+        + _sig("2026-09-24", "coinbase", "0.5")
+        + _sig("2026-09-25", "trend", "1.0")
+        + _sig("2026-09-25", "trend", "inf")  # nieczytelne k w jednym wierszu → niespójne
+    )
+    results = [
+        _res("2026-09-24", "1.25", "0.5"),
+        _res("2026-09-25", "", "0.5"),  # użyte k puste
+        _res("nie-data", "1.0", "0.5"),
+    ]
+    chk = od.k_announced_vs_used(signals, results)
+    assert chk["pairs"] == 6 and sum(chk["counts"].values()) == 6
+    assert chk["counts"] == {**K_ZERO, "equal": 2, "unreadable": 4}
+    assert [(d["date"], d["component"], d["what"]) for d in chk["unreadable"]] == [
+        ("2026-09-24", "coinbase", "k ogłoszone nie jest liczbą"),
+        ("2026-09-25", "trend", "k użyte nie jest liczbą"),
+        ("nie-data", "trend", "data wyniku nie jest datą"),
+        ("nie-data", "coinbase", "data wyniku nie jest datą"),
+    ]
+    assert [
+        (d["as_of"], d["values"], d["has_result"]) for d in chk["inconsistent_announcements"]
+    ] == [("2026-09-25", [{"k": 1.0, "rows": 1}, {"k": None, "rows": 1}], False)]
+    # `as_of` obcina ogłoszenia tak jak wyniki: dzień 25.09 znika z opisu
+    cut = od.k_announced_vs_used(signals, results[:1], as_of=date(2026, 9, 24))
+    assert cut["inconsistent_announcements"] == [] and cut["pairs"] == 2
+    # pusty dziennik i brak pliku ogłoszeń — bez błędu
+    assert od.k_announced_vs_used([], [])["counts"] == K_ZERO
+    none = od.k_announced_vs_used([], results[:1])
+    assert none["counts"] == {**K_ZERO, "no_announcement": 2} and none["different"] == []
+    lines = od._render_k(chk)
+    assert "  nieczytelne — nie-data trend (k_trend): data wyniku nie jest datą" in lines
+    assert (
+        "  ogłoszenie niespójne — 2026-09-25 trend: k 1.0 w 1 wierszu, k nieczytelne w 1 wierszu"
+        " — wyniku następnego dnia nie ma w migawce"
+    ) in lines
+    # długa lista: wydruk pokazuje pierwsze K_SHOWN pozycji, resztę zostawia w --json
+    many = od.k_announced_vs_used([], [_res(_day(i), "1.0", "0.5") for i in range(od.K_SHOWN)])
+    assert f"    … jeszcze {od.K_SHOWN} (pełna lista: --json)" in od._render_k(many)
+
+
+@settings(max_examples=100, deadline=None)
+@given(
+    ks=st.lists(
+        st.tuples(
+            st.floats(0.0, 2.0, allow_nan=False),
+            st.floats(0.0, 2.0, allow_nan=False),
+            st.integers(1, 4),
+        ),
+        min_size=1,
+        max_size=25,
+    ),
+    data=st.data(),
+)
+def test_k_check_properties(ks, data):
+    """Zgodne ogłoszenia → same „zgodne”; jedna zmieniona liczba → dokładnie jedna „różnica”
+    z tym dniem i tą składową; brak ogłoszenia nigdy nie jest „różnicą”; grupy sumują się do par."""
+    signals, results = [], []
+    for i, (kt, kc, rows) in enumerate(ks):  # tekst = pełna liczba, jak w plikach dziennika
+        signals += _sig(_day(i - 1), "trend", repr(kt), rows) + _sig(
+            _day(i - 1), "coinbase", repr(kc)
+        )
+        results.append(_res(_day(i), repr(kt), repr(kc)))
+    pairs = 2 * len(ks)
+    ok = od.k_announced_vs_used(signals, results)
+    assert ok["counts"] == {**K_ZERO, "equal": pairs} and ok["pairs"] == pairs
+    # jedna zmieniona liczba w wyniku
+    i = data.draw(st.integers(0, len(ks) - 1))
+    comp = data.draw(st.sampled_from(sorted(od.K_COLUMNS)))
+    old = ks[i][0] if comp == "trend" else ks[i][1]
+    new = data.draw(st.floats(0.0, 2.0, allow_nan=False).filter(lambda x: x != old))
+    broken = [dict(r) for r in results]
+    broken[i][od.K_COLUMNS[comp]] = repr(new)
+    bad = od.k_announced_vs_used(signals, broken)
+    assert bad["counts"] == {**K_ZERO, "equal": pairs - 1, "different": 1}
+    (d,) = bad["different"]
+    assert (d["date"], d["as_of"], d["component"]) == (_day(i), _day(i - 1), comp)
+    assert d["announced"] == old and d["used"] == new and bad["max_abs_diff"] == abs(new - old)
+    # usunięte ogłoszenia jednego dnia → „brak ogłoszenia”, nigdy „różnica”
+    gone = [r for r in signals if r["as_of"] != _day(i - 1)]
+    miss = od.k_announced_vs_used(gone, results)
+    assert miss["counts"] == {**K_ZERO, "equal": pairs - 2, "no_announcement": 2}
+    assert {d["date"] for d in miss["no_announcement"]} == {_day(i)}
+    assert sum(miss["counts"].values()) == sum(bad["counts"].values()) == pairs
+
+
+def test_k_write_format_keeps_full_number(tmp_path):
+    """Porównanie k jest dokładne, bo dziennik zapisuje pełną liczbę. Test przepuszcza liczby przez
+    TEN SAM zapis co nocny przebieg (`live_journal.append_rows`, katalog tymczasowy) i czyta je tak
+    jak skrypt odczytu (`csv.DictReader`): gdyby zapis zaczął zaokrąglać, ten test padnie."""
+    from backtest import live_journal as lj
+
+    ks = [0.1 + 0.2, 1 / 3, 1.5000000000000002, 2.0, 5e-324, 1.2345678901234567]
+    days = [_day(i) for i in range(len(ks))]
+    sig = pd.DataFrame(
+        {
+            "as_of": [_day(i - 1) for i in range(len(ks))] * 2,
+            "component": ["trend"] * len(ks) + ["coinbase"] * len(ks),
+            "phase": 0,
+            "symbol": "SYN0USDT",
+            "sign": 1,
+            "weight": 0.1,
+            "k": ks + ks[::-1],
+        }
+    )
+    res = pd.DataFrame({"date": days, "k_trend": ks, "k_coinbase": ks[::-1]})
+    key = ["as_of", "component", "phase", "symbol"]
+    assert lj.append_rows(tmp_path / "sygnaly.csv", sig, key, ["sign", "weight", "k"])[0] == len(
+        sig
+    )
+    assert lj.append_rows(tmp_path / "wyniki.csv", res, ["date"], ["k_trend", "k_coinbase"])[0] == 6
+    signals = _csv((tmp_path / "sygnaly.csv").read_text(encoding="utf-8"))
+    results = _csv((tmp_path / "wyniki.csv").read_text(encoding="utf-8"))
+    assert [float(r["k_trend"]) for r in results] == ks  # liczba wraca bit w bit
+    chk = od.k_announced_vs_used(signals, results)
+    assert chk["counts"] == {**K_ZERO, "equal": 12}
+
+
+@needs_git
+def test_start_day_block_present_only_with_start_row(tmp_path, capsys):
+    repo = str(_repo_at(tmp_path, [("2026-12-25", 92)], blanks=(0,)))  # r_trend dnia startu pusty
+    rep = od.reading(repo, as_of=date(2026, 12, 24))
+    assert rep["start_day"] == {
+        "date": "2026-09-24",
+        "values": {
+            "r_trend": None,
+            "r_coinbase": _rc(0),
+            "k_trend": 1.5,
+            "k_coinbase": 0.5,
+            "r_port": _rp(0),
+            "equity": 1.0,
+            "drawdown": 0.0,
+        },
+        "included_in_legs": True,
+        "note": od.START_DAY_NOTE,
+    }
+    txt = od.render(rep)
+    assert "Dzień startu 2026-09-24 pokazany osobno — tylko opis; dzień ZOSTAJE w średniej" in txt
+    assert "zwroty dnia: trend —, premia Coinbase -0.200 %, portfel R1 +0.050 %" in txt
+    assert "mnożniki k: trend 1.5, premia Coinbase 0.5; kapitał 1.000000, obsunięcie 0.000 %" in txt
+    assert f"zastrzeżenie (dziennik/README.md, Poprawka 1): {od.START_DAY_NOTE}" in txt
+    assert "ZA WCZEŚNIE" not in txt and "UWAGA" not in txt  # blok niczego nie ocenia
+    # ten sam blok w --json i w wydruku tekstowym komendy
+    assert od.main(["--repo", repo, "--as-of", "2026-12-24", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["start_day"] == rep["start_day"]
+    assert od.main(["--repo", repo, "--as-of", "2026-12-24"]) == 0
+    assert "Dzień startu 2026-09-24 pokazany osobno" in capsys.readouterr().out
+    # bez wiersza dnia startu (wyniki od 25.09): brak bloku, bez błędu; w --json klucz z null
+    late = str(_repo(tmp_path / "b", FILES))
+    assert od.main(["--repo", late, "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "start_day" in out and out["start_day"] is None
+    assert od.main(["--repo", late]) == 0
+    text = capsys.readouterr().out
+    assert "Dzień startu" not in text and od.START_DAY_NOTE not in text
+    # pierwszy dzień wyniku bez ogłoszenia z dnia poprzedniego: „brak ogłoszenia”, bez błędu
+    assert out["k_announced_vs_used"]["counts"] == {**K_ZERO, "different": 1, "no_announcement": 3}
+    assert "brak ogłoszenia — 2026-09-25 trend (k_trend)" in text
+    # wiersz dnia startu obcięty przez --as-of sprzed startu: też brak bloku
+    one = _repo_at(tmp_path / "c", [("2026-09-24", 1)])
+    cut = od.reading(str(one), as_of=date(2026, 9, 23))
+    assert cut["start_day"] is None and cut["k_announced_vs_used"]["pairs"] == 0
+    assert od.start_day([]) is None and od.start_day([{"date": "2026-09-25"}]) is None
+
+
+@needs_git
+def test_start_day_stays_in_mean_se_and_day_count(tmp_path):
+    """Dzień startu jest pokazany osobno, ale NIE wyłączony: liczba dni, średnia i próg każdej nogi
+    liczą się ze wszystkich dni (92, nie 91)."""
+    first = (0.03, -0.04, 0.05)  # zwroty dnia startu, których nie da się pomylić z resztą
+    rep = od.reading(_repo_k(tmp_path, 92, first_row=first), as_of=date(2026, 12, 24))
+    assert rep["status"]["binding"] and rep["status"]["reading"] == 1
+    assert rep["window"] == {"first": "2026-09-24", "last": "2026-12-24", "n": 92, "days": 92}
+    v = rep["start_day"]["values"]
+    assert (v["r_trend"], v["r_coinbase"], v["r_port"]) == first
+    assert (v["k_trend"], v["k_coinbase"]) == (_kt(0), _kc(0))
+    legs = {g["key"]: g for g in rep["legs"]}
+    rest = {"TS1": _rt, "CP1": _rc, "R1": _rp}
+    for key, x0 in zip(rest, first, strict=True):
+        g, leg = legs[key], next(leg for leg in od.LEGS if leg.key == key)
+        total = x0 + sum(rest[key](i) for i in range(1, 92))
+        assert g["n"] == 92 and g["total"] == pytest.approx(total), key
+        assert g["mean"] == pytest.approx(total / 92 * 365), key
+        with_start = od.refutation(leg.mu, leg.sigma, 92)
+        assert g["threshold"] == pytest.approx(with_start["threshold"]), key
+        assert g["se"] == pytest.approx(with_start["se"]), key
+        assert g["threshold"] != pytest.approx(od.refutation(leg.mu, leg.sigma, 91)["threshold"])
+        assert g["mean"] != pytest.approx(
+            (total - x0) / 91 * 365
+        ), key  # bez dnia startu byłoby inaczej
+    r_port = [first[2]] + [_rp(i) for i in range(1, 92)]
+    assert rep["vol_band"]["n"] == 92
+    assert rep["vol_band"]["vol"] == pytest.approx(statistics.stdev(r_port) * math.sqrt(365))
+
+
+@needs_git
+def test_descriptive_additions_do_not_touch_legs_window_band_or_status(tmp_path):
+    """Regresja: liczba dni, średnia, próg, werdykt i status wiążący każdej nogi, okno, pasmo
+    zmienności, kryteria 1–4 i carry nie zależą od k w ogłoszeniach ani od bloku dnia startu."""
+    as_of = date(2026, 12, 24)
+    base = od.reading(_repo_k(tmp_path / "a", 92), as_of=as_of)
+    announced = {
+        (8, "trend", 1): "1.0625",  # ogłoszenie niespójne
+        (20, "coinbase", 0): "0.75",  # różnica
+        (40, "trend", 0): "",  # k puste w jednym wierszu
+        (41, "coinbase", 0): "abc",  # k nieczytelne
+        **{(60, "trend", j): "1.875" for j in range(TREND_ROWS)},  # różnica w całym dniu
+    }
+    var = od.reading(_repo_k(tmp_path / "b", 92, announced=announced), as_of=as_of)
+    assert base["k_announced_vs_used"]["counts"] == {**K_ZERO, "equal": 184}
+    assert var["k_announced_vs_used"]["counts"] == {
+        "equal": 179,
+        "different": 2,
+        "no_announcement": 0,
+        "inconsistent": 2,
+        "unreadable": 1,
+    }
+    for key in CORE:
+        assert var[key] == base[key], key
+    assert base["status"]["binding"] and all(g["binding"] for g in base["legs"])
+    assert all(v["ok"] for v in var["mechanics"].values())  # kryterium 2 nie widzi różnic k
+    # każda noga = leg_reading ze WSZYSTKICH wierszy pliku (z dniem startu), status wspólny
+    files = _journal_k(92)
+    for g in var["legs"]:
+        leg = next(leg for leg in od.LEGS if leg.key == g["key"])
+        values = [r[leg.column] for r in _csv(files[leg.file])]
+        assert g == od.leg_reading(leg, values, var["status"]), g["key"]
+    # wydruk: stary raport + dwa dopisane bloki, nic poza tym
+    for rep in (base, var):
+        old = od.render({k: v for k, v in rep.items() if k not in ADDED})
+        extra = od._render_start_day(rep["start_day"]) + od._render_k(rep["k_announced_vs_used"])
+        assert "Dzień startu" not in old and "Mnożnik k" not in old
+        assert od.render(rep).replace("\n" + "\n".join(extra), "", 1) == old
+
+
+def test_start_day_note_is_readme_wording():
+    """Zastrzeżenie w bloku dnia startu = dosłowne brzmienie dziennik/README.md (Poprawka 1)."""
+    text = " ".join((ROOT / "dziennik" / "README.md").read_text(encoding="utf-8").split())
+    assert od.START_DAY_NOTE in text
+    assert f"{od.START_DAY_NOTE} — w odczycie dzień 24.09 pokazywany osobno" in text
+    assert od.R1_START == date(2026, 9, 24) == START
+
+
+def test_readme_records_descriptive_additions():
+    """Wpis o dodatkach opisowych w dziennik/README.md nazywa te same klucze i kolumny co skrypt."""
+    text = (ROOT / "dziennik" / "README.md").read_text(encoding="utf-8")
+    head = "### Dodatki opisowe w skrypcie odczytu (2026-12-10"
+    flat = " ".join(text.split(head, 1)[1].split("\n## ", 1)[0].split())
+    for key in ADDED:
+        assert f"`{key}`" in flat, key
+    for comp, col in od.K_COLUMNS.items():
+        assert f"składowa `{comp}` ↔ kolumna `{col}`" in flat, comp
+    assert od.START_DAY_NOTE in flat and "To nie jest Poprawka N" in flat
+    assert "dzień **zostaje** w średniej" in flat and "bez tolerancji" in flat
 
 
 # ------------------------------------------------------------------ stałe i dokumentacja

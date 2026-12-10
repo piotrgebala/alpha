@@ -17,7 +17,12 @@ Co liczy:
   co strona (`tools/strona_dziennika.carry_state`), tu tylko progi; (c) zgodność z giełdą — pole
   „carry zmiany” z tego samego licznika plus (tylko z flagą `--carry-sprawdz-gielde`) jedno
   ponowne pobranie funding COIN-M i przeliczenie `journal_carry.carry_rows`. Wynik carry wyłącznie
-  opisowo (netto_skum i ta sama suma w skali roku), bez werdyktu i bez progu obalenia.
+  opisowo (netto_skum i ta sama suma w skali roku), bez werdyktu i bez progu obalenia;
+- dodatki opisowe (2026-12-10) — POZA kryteriami 1–6, bez werdyktu, bez progu i bez wpływu na
+  status odczytu: (A) dzień startu wyniku R1 (R1_START) pokazany osobno z zastrzeżeniem z README
+  dziennika (Poprawka 1) — dzień ZOSTAJE w średniej, błędzie standardowym i liczbie dni każdej nogi;
+  (B) mnożnik k ogłoszony na jutro (`sygnaly.csv`, dzień D) zestawiony z k użytym w wyniku
+  (`wyniki.csv`, dzień D + 1) — raport wskazuje dzień i składową, przyczyny nie ocenia.
 
 Zasady: czyta WYŁĄCZNIE `<repo>@origin/master:dziennik/*` (przez `strona_dziennika`) i niczego nie
 zapisuje. Jest reporterem: pisze „próg przekroczony / nieprzekroczony”; werdykt o strategii podpisuje
@@ -195,6 +200,47 @@ CARRY_CRITERIA = {
 }
 CARRY_RESULT = "wynik opisowo, bez werdyktu: netto_skum i ta sama suma przeliczona na rok"
 CARRY_UNMET = "Niespełnione (a)–(c) = błąd mechaniki do wyjaśnienia, nie ocena strategii."
+
+# Dodatki opisowe (2026-12-10; decyzje użytkownika 2026-12-07 i 2026-12-09) — POZA kryteriami 1–6:
+# bez werdyktu, bez progu, bez wpływu na status odczytu i na liczby nóg.
+# (A) Dzień startu wyniku R1 pokazany osobno. Zastrzeżenie = dosłowne brzmienie dziennik/README.md,
+# Poprawka 1 (pilnuje tests/test_odczyt_dziennika.py). Dzień ZOSTAJE w średniej, błędzie
+# standardowym i liczbie dni każdej nogi — „osobno” nie znaczy „wyłączony”.
+START_DAY_NOTE = (
+    "wynik liczony od zamknięcia 23.09 (00:00 UTC), a realne wejście byłoby możliwe dopiero "
+    "ok. 09:46 UTC"
+)
+# kolumny wiersza `wyniki.csv` w kolejności zapisu dziennika (`live_journal.journal_rows`)
+START_DAY_COLUMNS = (
+    "r_trend",
+    "r_coinbase",
+    "k_trend",
+    "k_coinbase",
+    "r_port",
+    "equity",
+    "drawdown",
+)
+# (B) Mnożnik k ogłoszony na jutro (`sygnaly.csv`: kolumna `k`, wiersze dnia `as_of` = D i składowej
+# `component`) a k użyte w wyniku (`wyniki.csv`: wiersz `date` = D + 1). Która składowa → która
+# kolumna wyniku, rozstrzyga kod nocnego przebiegu (`backtest/live_journal.py`): `components` nazywa
+# kolumny zwrotów „trend” i „coinbase”; `next_multipliers` bierze dla każdej ostatni wiersz kolumny
+# `k_<składowa>` z `sizing.apply_rules`, czyli mnożnik na dzień po `as_of`; `positions` wpisuje go
+# wierszom tej składowej (`pos["k"] = pos["component"].map(k)`); `journal_rows` zapisuje kolumny
+# `k_trend` i `k_coinbase` dnia wyniku z tej samej reguły.
+K_COLUMNS = {"trend": "k_trend", "coinbase": "k_coinbase"}
+# Format zapisu obu plików: `live_journal.append_rows` zapisuje ramkę pandas do CSV bez
+# `float_format`, czyli pełną liczbę (tekst, który po wczytaniu daje TĘ SAMĄ liczbę), bez
+# zaokrąglenia przy zapisie (pilnuje tests/test_odczyt_dziennika.py). Dlatego porównanie jest
+# DOKŁADNE: równość liczb po wczytaniu („1.5” i „1.50” to ta sama liczba). Tolerancji nie ma, bo
+# format zapisu żadnej nie wprowadza. Nie jest to próg oceny: także różnica rzędu 1e-16 trafia do
+# raportu jako „różnica”, z obiema wartościami i wielkością — przyczyny raport nie ocenia.
+K_CHECK_WHAT = "wynik opisowo, bez werdyktu i bez progu: k ogłoszone na jutro a k użyte w wyniku"
+K_CHECK_HOW = (
+    f"sygnaly.csv, kolumna k, dzień D, składowa {' / '.join(K_COLUMNS)} ↔ wyniki.csv, kolumna "
+    f"{' / '.join(K_COLUMNS.values())}, dzień D + 1; porównanie dokładne, bez tolerancji "
+    "(oba pliki zapisują pełną liczbę, bez zaokrąglenia)"
+)
+K_SHOWN = 10  # tyle pozycji każdej listy pokazuje wydruk tekstowy; pełne listy są w --json
 
 
 # ------------------------------------------------------------------ czyste funkcje
@@ -619,6 +665,139 @@ def exchange_check(file_rows: list[dict], fetch=None, config_path: Path = CONFIG
     return out
 
 
+# ------------------------------------------------------------------ dodatki opisowe (poza kryteriami)
+
+
+def _finite(x) -> float | None:
+    """Liczba skończona z tekstu CSV, bez zaokrąglania; puste, tekst, NaN i ±inf → None."""
+    xs, _ = clean([x])
+    return xs[0] if xs else None
+
+
+def _shift_day(day, days: int) -> str | None:
+    """Dzień przesunięty o `days` dni (ISO) albo None, gdy `day` nie jest datą ISO."""
+    try:
+        return (date.fromisoformat(day) + timedelta(days=days)).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def start_day(rows: list[dict], day: date = R1_START) -> dict | None:
+    """(A) Dzień startu wyniku R1 pokazany OSOBNO (README dziennika, Poprawka 1) — tylko opis.
+
+    Wartości wiersza `wyniki.csv` z dnia `day` (kolumny START_DAY_COLUMNS, bez zaokrąglania; brak
+    albo wartość nieczytelna → None) i zastrzeżenie z README. Brak wiersza → None: brak bloku, bez
+    błędu. Funkcja niczego nie wyłącza — dzień zostaje w średniej, błędzie standardowym i liczbie
+    dni każdej nogi (liczy je `leg_reading` z tych samych wierszy).
+    """
+    row = next((r for r in rows if r.get("date") == day.isoformat()), None)
+    if row is None:
+        return None
+    return {
+        "date": day.isoformat(),
+        "values": {c: _finite(row.get(c)) for c in START_DAY_COLUMNS},
+        "included_in_legs": True,
+        "note": START_DAY_NOTE,
+    }
+
+
+def k_announced_vs_used(
+    signals: list[dict], results: list[dict], as_of: date | None = None
+) -> dict:
+    """(B) k ogłoszone na jutro a k użyte w wyniku — TYLKO OPIS: bez werdyktu i bez progu.
+
+    Dla każdego wiersza wyniku (dzień D + 1) i każdej składowej z K_COLUMNS: k z wierszy
+    `sygnaly.csv` dnia `as_of` = D tej składowej kontra kolumna `k_<składowa>` wyniku. Każda para
+    (wiersz wyniku, składowa) trafia do dokładnie jednej grupy:
+    - „equal” — ta sama liczba (porównanie dokładne, uzasadnienie przy K_COLUMNS);
+    - „different” — inna liczba: dzień, składowa, obie wartości i różnica (użyte − ogłoszone);
+      `max_abs_diff` podaje największą z nich co do wartości bezwzględnej (opis skali, nie próg);
+    - „no_announcement” — brak wierszy tej składowej z dnia D; to NIE jest niezgodność;
+    - „inconsistent” — wiersze dnia D tej składowej niosą różne k (np. ręcznie zmieniony stary
+      wiersz), więc nie ma jednego k do porównania; szczegóły w `inconsistent_announcements`;
+    - „unreadable” — data wyniku albo któreś k nie jest liczbą skończoną.
+    `inconsistent_announcements` obejmuje WSZYSTKIE dni ogłoszeń, także ostatni (jeszcze bez
+    wyniku). `as_of` obcina ogłoszenia tak, jak `_cut` obcina wyniki. Pierwszy dzień wyniku nie ma
+    wyjątku: jest porównany, gdy ogłoszenie z dnia poprzedniego istnieje, a inaczej to „brak
+    ogłoszenia”. Wynik NIE wchodzi do kryteriów 1–6, do licznika „historia zmieniona” ani do
+    statusu odczytu — raport wskazuje dzień i składową, przyczyny nie ocenia.
+    """
+    limit = as_of.isoformat() if as_of is not None else None
+    groups: dict[tuple[str, str], dict[float | None, int]] = {}
+    for r in signals:
+        comp, day = r.get("component"), r.get("as_of") or ""
+        if comp not in K_COLUMNS or (limit is not None and day > limit):
+            continue
+        counts = groups.setdefault((day, comp), {})
+        k = _finite(r.get("k"))
+        counts[k] = counts.get(k, 0) + 1
+
+    result_days = {r.get("date") for r in results}
+    equal = 0
+    different, no_announcement, unreadable = [], [], []
+    inconsistent_pairs = 0
+    for r in results:
+        day = r.get("date")
+        prev = _shift_day(day, -1)  # dzień ogłoszenia D dla wyniku dnia D + 1
+        for comp, col in K_COLUMNS.items():
+            where = {"date": day, "as_of": prev, "component": comp, "column": col}
+            used = _finite(r.get(col))
+            counts = groups.get((prev, comp)) if prev is not None else None
+            if prev is None:
+                unreadable.append({**where, "what": "data wyniku nie jest datą"})
+            elif used is None:
+                unreadable.append({**where, "what": "k użyte nie jest liczbą"})
+            elif counts is None:
+                no_announcement.append(where)
+            elif len(counts) > 1:
+                inconsistent_pairs += 1
+            else:
+                (announced,) = counts
+                if announced is None:
+                    unreadable.append({**where, "what": "k ogłoszone nie jest liczbą"})
+                elif announced == used:
+                    equal += 1
+                else:
+                    different.append(
+                        {**where, "announced": announced, "used": used, "diff": used - announced}
+                    )
+
+    inconsistent = []
+    for (day, comp), counts in sorted(groups.items()):
+        if len(counts) > 1:
+            values = sorted(counts.items(), key=lambda kv: (kv[0] is None, kv[0] or 0.0))
+            result_day = _shift_day(day, 1)
+            inconsistent.append(
+                {
+                    "as_of": day,
+                    "component": comp,
+                    "column": K_COLUMNS[comp],
+                    "values": [{"k": k, "rows": n} for k, n in values],
+                    "result_day": result_day,
+                    "has_result": result_day is not None and result_day in result_days,
+                }
+            )
+    return {
+        "what": K_CHECK_WHAT,
+        "how": K_CHECK_HOW,
+        "columns": dict(K_COLUMNS),
+        "pairs": len(results) * len(K_COLUMNS),
+        "counts": {
+            "equal": equal,
+            "different": len(different),
+            "no_announcement": len(no_announcement),
+            "inconsistent": inconsistent_pairs,
+            "unreadable": len(unreadable),
+        },
+        # największa różnica bezwzględna — sam opis skali (nie próg); None, gdy różnic nie ma
+        "max_abs_diff": max((abs(d["diff"]) for d in different), default=None),
+        "different": different,
+        "no_announcement": no_announcement,
+        "unreadable": unreadable,
+        "inconsistent_announcements": inconsistent,
+    }
+
+
 # ------------------------------------------------------------------ odczyt z repo
 
 
@@ -679,7 +858,8 @@ def reading(
 
     Niczego nie zapisuje w repo. `carry_exchange` = krok (c) z siecią (`exchange_check`, flaga
     `--carry-sprawdz-gielde`; plik pobrania tylko w katalogu tymczasowym, usuwanym); `fetch` —
-    atrapa pobrania w testach.
+    atrapa pobrania w testach. Klucze `start_day` (None, gdy w migawce nie ma wiersza dnia startu)
+    i `k_announced_vs_used` to dodatki opisowe: żaden inny klucz od nich nie zależy.
     """
     ref = sd.REF if as_of is None else snapshot_ref(repo, as_of)
     if now is None:
@@ -691,6 +871,8 @@ def reading(
     with _ref(ref):
         state, n_runs = sd.build_state(repo, now)
         files = {name: _cut(sd.rows(repo, name), as_of) for name in {g.file for g in LEGS}}
+        # ogłoszenia — tylko do opisu „k ogłoszone a użyte”; kryteria 1–4 liczy z nich build_state
+        signals = sd.rows(repo, "sygnaly.csv")
         # plik carry do (c) — tylko na żądanie i tylko, gdy strona go przeczytała (build_state)
         want = carry_exchange and not state["carry"].get("error")
         carry_file = sd.rows(repo, sd.CARRY_CSV) if want else []
@@ -765,6 +947,9 @@ def reading(
             "exchange_requested": carry_exchange,
             "exchange": exchange,
         },
+        # dodatki opisowe (2026-12-10) — poza kryteriami, bez werdyktu; nic wyżej od nich nie zależy
+        "start_day": start_day(r1),
+        "k_announced_vs_used": k_announced_vs_used(signals, r1, as_of),
     }
 
 
@@ -889,6 +1074,92 @@ def _render_carry(car: dict) -> list[str]:
     return lines
 
 
+def _k_txt(x: float | None, missing: str = "—") -> str:
+    """Mnożnik w pełnym zapisie — porównanie k jest dokładne, więc wydruk go nie zaokrągla."""
+    return missing if x is None else repr(x)
+
+
+def _render_start_day(block: dict | None) -> list[str]:
+    """Blok „Dzień startu … pokazany osobno” (dodatek A) — tylko opis; brak wiersza = brak bloku."""
+    if not block:
+        return []
+    v = block["values"]
+    equity = "—" if v["equity"] is None else f"{v['equity']:.6f}"
+    drawdown = "—" if v["drawdown"] is None else f"{100 * v['drawdown']:.3f} %"
+    return [
+        "",
+        f"Dzień startu {block['date']} pokazany osobno — tylko opis; dzień ZOSTAJE w średniej, "
+        "błędzie standardowym i liczbie dni każdej nogi",
+        f"  zwroty dnia: trend {_pct(v['r_trend'], 3)}, premia Coinbase "
+        f"{_pct(v['r_coinbase'], 3)}, portfel R1 {_pct(v['r_port'], 3)}",
+        f"  mnożniki k: trend {_k_txt(v['k_trend'])}, premia Coinbase {_k_txt(v['k_coinbase'])}; "
+        f"kapitał {equity}, obsunięcie {drawdown}",
+        f"  zastrzeżenie (dziennik/README.md, Poprawka 1): {block['note']}",
+    ]
+
+
+def _shown(items: list, line) -> list[str]:
+    """Pierwsze K_SHOWN pozycji listy jako linie wydruku + informacja, ile zostało w --json."""
+    lines = [line(x) for x in items[:K_SHOWN]]
+    if len(items) > K_SHOWN:
+        lines.append(f"    … jeszcze {len(items) - K_SHOWN} (pełna lista: --json)")
+    return lines
+
+
+def _render_k(chk: dict | None) -> list[str]:
+    """Sekcja „Mnożnik k” (dodatek B): k ogłoszone na jutro a k użyte — opis, bez werdyktu."""
+    if not chk:
+        return []
+    c = chk["counts"]
+    lines = [
+        "",
+        f"Mnożnik k — {chk['what']} (poza kryteriami 1–6; nie zmienia kryterium 2, licznika "
+        "„historia zmieniona” ani statusu odczytu)",
+        f"  co porównane: {chk['how']}",
+        f"  porównań {chk['pairs']} (wiersz wyniku × składowa): zgodne {c['equal']}, "
+        f"różnica {c['different']}, brak ogłoszenia {c['no_announcement']}, "
+        f"ogłoszenie niespójne {c['inconsistent']}, nieczytelne {c['unreadable']}",
+    ]
+    if chk["max_abs_diff"] is not None:
+        lines.append(f"  największa różnica bezwzględna: {chk['max_abs_diff']:.3g}")
+    lines += _shown(
+        chk["different"],
+        lambda d: (
+            f"  różnica — {d['date']} {d['component']} ({d['column']}): ogłoszone "
+            f"{_k_txt(d['announced'])} (dnia {d['as_of']}), użyte {_k_txt(d['used'])}, "
+            f"różnica {d['diff']:+.3g}"
+        ),
+    )
+    lines += _shown(
+        chk["no_announcement"],
+        lambda d: (
+            f"  brak ogłoszenia — {d['date']} {d['component']} ({d['column']}): "
+            f"brak wierszy tej składowej z dnia {d['as_of']}"
+        ),
+    )
+    lines += _shown(
+        chk["inconsistent_announcements"],
+        lambda d: (
+            f"  ogłoszenie niespójne — {d['as_of']} {d['component']}: "
+            + ", ".join(
+                f"k {_k_txt(x['k'], 'nieczytelne')} w {_n(x['rows'], 'wierszu', 'wierszach')}"
+                for x in d["values"]
+            )
+            + (
+                f" — k wyniku dnia {d['result_day']} bez porównania"
+                if d["has_result"]
+                else " — wyniku następnego dnia nie ma w migawce"
+            )
+        ),
+    )
+    lines += _shown(
+        chk["unreadable"],
+        lambda d: (f"  nieczytelne — {d['date']} {d['component']} ({d['column']}): {d['what']}"),
+    )
+    lines.append("  Raport wskazuje dzień i składową; przyczyny nie ocenia.")
+    return lines
+
+
 def render(rep: dict) -> str:
     """Raport tekstowy (prosty język, zasada 17)."""
     w, st = rep["window"], rep["status"]
@@ -971,6 +1242,9 @@ def render(rep: dict) -> str:
         "założeń; zakładanego zysku 3–12 miesięcy nie są w stanie potwierdzić.",
     ]
     lines += _render_carry(rep["carry"])
+    # dodatki opisowe — poza kryteriami; wydruk bez tych kluczy (starszy raport) zostaje bez sekcji
+    lines += _render_start_day(rep.get("start_day"))
+    lines += _render_k(rep.get("k_announced_vs_used"))
     lines += [
         "",
         "Skrypt jest reporterem — werdykt o strategii podpisuje Claude w dokumentacji odczytu.",

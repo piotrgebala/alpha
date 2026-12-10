@@ -770,6 +770,51 @@ Skrypt jest reporterem („próg przekroczony / nieprzekroczony”); werdykt o k
 w dokumentacji odczytu, a decyzja o szczeblu 4 należy do użytkownika. Kryteria 1–4 skrypt liczy tymi samymi
 definicjami co strona dziennika (`tools/strona_dziennika.build_state`). Testy: `tests/test_odczyt_dziennika.py`.
 
+### Dodatki opisowe w skrypcie odczytu (2026-12-10, decyzje użytkownika 2026-12-07 i 2026-12-09, przed pierwszym odczytem)
+
+Podstawa: decyzje użytkownika z 2026-12-07 („4a, 5b”: poprawka może wejść, przed odczytem tylko osobny dzień
+24.09 i porównanie k) oraz z 2026-12-09 („Czwartek 10.12” — dzień wprowadzenia). Zapis powstał **przed pierwszym
+odczytem**. Zmianę sprawdzono wyłącznie na danych sztucznych; skryptu odczytu nie uruchamiano przy niej na
+prawdziwym dzienniku, więc dodatki nie zależą od wyniku dziennika.
+
+**Co to jest.** Zmiana samego skryptu odczytu (`backtest/odczyt_dziennika.py`). Skrypt tylko czyta pliki
+dziennika i niczego nie zapisuje; ta zmiana nie dodała żadnej operacji zapisu. To nie jest Poprawka N: kod
+nocnego przebiegu, jego konfiguracja i pliki dziennika zostają bez zmian. **Bez zmian zostają też: reguły handlu,
+progi (kryteria 1–6, pasmo zmienności, stałe μ, σ i z), daty odczytów i pozycje.** Komendy odczytu — jak wyżej.
+
+**Co doszło.** Dwa bloki na końcu wydruku i dwa klucze w `--json`. Oba są tylko opisowe: bez werdyktu, bez
+progu i bez wpływu na status odczytu.
+
+1. **Dzień startu 2026-09-24 pokazany osobno** (klucz `start_day`). Blok podaje wynik tego dnia z `wyniki.csv`
+   (zwroty trendu, premii Coinbase i portfela R1, oba mnożniki k, kapitał, obsunięcie) oraz zastrzeżenie
+   z Poprawki 1: wynik liczony od zamknięcia 23.09 (00:00 UTC), a realne wejście byłoby możliwe dopiero
+   ok. 09:46 UTC. „Osobno” nie znaczy „wyłączony”: dzień **zostaje** w średniej, w błędzie standardowym
+   i w liczbie dni każdej nogi. Pierwszy odczyt nadal liczy 92 dni wyniku R1 (nie 91), więc próg obalenia
+   się nie zmienia. Gdy w migawce nie ma wiersza z tego dnia, bloku nie ma (w `--json`: `null`), bez błędu.
+2. **Mnożnik k ogłoszony na jutro a k użyte w wyniku** (klucz `k_announced_vs_used`). Mnożnik k to liczba,
+   przez którą reguła R1 mnoży pozycje składowej, żeby portfel trzymał docelową zmienność. Skrypt zestawia k
+   z `sygnaly.csv` (kolumna `k`, wiersze dnia D) z k w `wyniki.csv` (wiersz dnia D + 1): składowa `trend` ↔
+   kolumna `k_trend`, składowa `coinbase` ↔ kolumna `k_coinbase`. Tak przypisuje je kod nocnego przebiegu
+   (`next_multipliers`, `positions` i `journal_rows` w `backtest/live_journal.py`). Porównanie jest dokładne,
+   bez tolerancji, bo oba pliki zapisują pełną liczbę, bez zaokrąglenia. Każda para (wiersz wyniku, składowa)
+   trafia do jednej grupy:
+   - **zgodne** — ta sama liczba;
+   - **różnica** — inna liczba; raport podaje dzień, składową, obie liczby i ich różnicę;
+   - **brak ogłoszenia** — z dnia D nie ma wierszy tej składowej; to nie jest niezgodność;
+   - **ogłoszenie niespójne** — wiersze jednego dnia i jednej składowej niosą różne k (np. po ręcznej zmianie
+     starego wiersza), więc nie ma jednego k do porównania; raport podaje dzień, składową i te wartości;
+   - **nieczytelne** — wartość nie jest liczbą albo data nie jest datą.
+
+   Raport wskazuje dzień i składową; przyczyny nie ocenia. Różnice **nie wchodzą** do licznika „historia
+   zmieniona” ani do kryterium 2 (spójność) — sens tych kryteriów zostaje ten sam.
+
+**Czego ta zmiana nie obejmuje.** Porównania wag pozycji ani wyniku przeliczonego z zapisanych pozycji i cen.
+Pole z wersją kodu we wpisie `przebiegi.log` dziś nie wchodzi: wejdzie po 24.12 (po pierwszym odczycie).
+
+**Sprawdzenie.** Testy na danych sztucznych w `tests/test_odczyt_dziennika.py`: zgodność, luka, ręcznie
+zmieniony stary wiersz ogłoszeń, dzień bez ogłoszenia, blok dnia startu oraz regresja — liczba dni, średnia,
+próg, werdykt i status wiążący każdej nogi, okno i pasmo zmienności są takie same jak przed zmianą.
+
 ## Sprawdzian przed startem (2026-09-24)
 
 - **Zgodność z backtestem** na wspólnym okresie 2025-10-15 → 2026-06-29 (258 dni), dane świeże vs
