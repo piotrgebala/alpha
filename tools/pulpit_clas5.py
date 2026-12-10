@@ -5,7 +5,7 @@ zakładki #radar, #dziennik, #tokeny, #mapa). Powłoka `tools/pulpit_clas5_szabl
 z zakładkami; każda zakładka to osobna strona w <iframe srcdoc>, tworzonym przy pierwszym otwarciu.
 Źródła zakładek zostają samodzielnymi stronami i działają bez zmian:
 
-    dziennik  docs/strona_dziennik.html  baza dziennik/stan (rutyna Cowork, 06:30 UTC)
+    dziennik  docs/strona_dziennik.html  baza dziennik/stan, rutyna 04:35 UTC (05:35 w Polsce zimą)
     tokeny    tools/strona_tokeny.html   baza tokeny/stan (docs/rag/12)
     mapa      docs/mapa_projektu.html    statyczna
     radar     tools/strona_radar.html    baza radar/stan (zadanie zaplanowane „Radar” na koncie, codziennie)
@@ -19,14 +19,20 @@ Każdy dokument trafia do powłoki jako blok <script type="application/json" id=
 z JSON-em napisu, w którym każdy znak „<” jest zapisany jako \\u003c — w bloku nie może się pojawić
 ani „</script”, ani „<!--”.
 
-    python3 tools/pulpit_clas5.py             # złóż i zapisz tools/pulpit_clas5.html i instrukcję rutyny
+    python3 tools/pulpit_clas5.py             # złóż i zapisz tools/pulpit_clas5.html i treść rutyny
     python3 tools/pulpit_clas5.py --sprawdz   # kod 1, gdy któryś zapisany plik różni się od złożenia
 
-Instrukcja rutyny Cowork, która co rano zapisuje dane zakładki Dziennik (`tools/rutyna_dziennika.md`), to
-szablon `tools/rutyna_dziennika_szablon.md` z WKLEJONYM `tools/strona_dziennika.py` i jego sumą SHA-256
-(liczoną jak w rutynie: bajty bez końcowych białych znaków, CRLF → LF). Rutyna nie pobiera kodu z repo
-(strażnik uprawnień Cowork blokuje uruchamianie kodu z repo), więc każda zmiana skryptu danych wymaga
-wklejenia nowej instrukcji w Cowork — test aktualności przypomina o tym czerwonym wynikiem.
+Treść zadania zaplanowanego (rutyny), które co rano o 04:35 UTC (05:35 w Polsce zimą) zapisuje dane
+zakładki Dziennik (`tools/rutyna_dziennika.md`), to szablon `tools/rutyna_dziennika_szablon.md` z wpisaną
+sumą SHA-256 pliku `tools/strona_dziennika.py`. Kodu skryptu w treści NIE ma. Rutyna pobiera plik
+z przypiętego commitu (`git cat-file blob <COMMIT>:tools/strona_dziennika.py`), jednym poleceniem sprawdza
+jego sumę (kod 90 = nie ma pliku albo commitu, kod 91 = inna suma) i dopiero po zgodnej sumie go uruchamia.
+Suma to sha256 bajtów pliku w gicie: tekst z `czytaj()` (końce linii LF) zakodowany w UTF-8, bez żadnego
+przycinania — ten sam wynik na Windows i na serwerze (tests/test_pulpit_clas5.py sprawdza, że plik w gicie
+nie ma znaku CR i że obie sumy są równe). Znacznik `<COMMIT>` zostaje w pliku w repo, bo plik nie może znać
+sha commitu, w którym leży; pełne sha wpisuje się przy wklejaniu treści do zadania. Zmiana skryptu danych
+nie dociera do rutyny sama: rutyna uruchamia plik z przypiętego commitu, dopóki użytkownik nie wklei nowej
+treści (nowy commit i nowa suma). Test aktualności przypomina o tym czerwonym wynikiem.
 
 Tylko biblioteka standardowa. Wynik deterministyczny: te same źródła dają te same bajty; końce
 linii czyta się jako LF (klon z CRLF na Windows daje ten sam plik). Pilnuje tests/test_pulpit_clas5.py
@@ -54,7 +60,9 @@ ZNACZNIK = "<!--@LADUNKI@-->"
 SKRYPT_RUTYNY = Path("tools/strona_dziennika.py")
 SZABLON_RUTYNY = Path("tools/rutyna_dziennika_szablon.md")
 RUTYNA = ROOT / "tools" / "rutyna_dziennika.md"
-KONIEC_SKRYPTU = "=====KONIEC SKRYPTU====="
+# Znaczniki szablonu rutyny: sumę wpisuje złożenie; <COMMIT> zostaje (pełne sha wpisuje się przy wklejaniu).
+ZNACZNIK_SUMY = "@SUMA@"
+ZNACZNIK_COMMITU = "<COMMIT>"
 LIMIT_STRONY = 16 * 1024 * 1024  # limit platformy dla publikowanej strony
 
 # Szkielet platformy (bajt w bajt z opublikowanych stron): GLOWA + [preludium] + BODY + źródło + KONIEC.
@@ -152,21 +160,21 @@ def zloz(root: Path = ROOT) -> str:
 
 
 def suma_skryptu(skrypt: str) -> str:
-    """SHA-256 skryptu tak, jak liczy ją rutyna: bajty UTF-8 bez końcowych białych znaków, CRLF → LF."""
-    return hashlib.sha256(skrypt.encode("utf-8").rstrip().replace(b"\r\n", b"\n")).hexdigest()
+    """SHA-256 tekstu z `czytaj()` zakodowanego w UTF-8, bez przycinania i bez zamiany końców linii.
+
+    Gdy plik w gicie nie ma znaku CR, to są te same bajty, które daje
+    `git cat-file blob <commit>:tools/strona_dziennika.py` — właśnie ich sumę sprawdza rutyna.
+    """
+    return hashlib.sha256(skrypt.encode("utf-8")).hexdigest()
 
 
 def instrukcja_rutyny(root: Path = ROOT) -> str:
-    """Instrukcja rutyny zakładki Dziennik: szablon + wklejony skrypt danych + jego suma."""
+    """Treść rutyny zakładki Dziennik: szablon z sumą skryptu danych; kodu skryptu w niej nie ma."""
     szablon = czytaj(root / SZABLON_RUTYNY)
-    skrypt = czytaj(root / SKRYPT_RUTYNY).rstrip()
-    for znacznik in ("@SUMA@", "@SKRYPT@", KONIEC_SKRYPTU):
+    for znacznik in (ZNACZNIK_SUMY, ZNACZNIK_COMMITU):
         if szablon.count(znacznik) != 1:
             raise ValueError(f"{SZABLON_RUTYNY}: znacznik {znacznik} musi wystąpić dokładnie raz")
-    if KONIEC_SKRYPTU in skrypt:
-        raise ValueError(f"{SKRYPT_RUTYNY} zawiera znacznik końca skryptu {KONIEC_SKRYPTU}")
-    # najpierw suma, potem skrypt — treść skryptu nie przechodzi już przez żadną zamianę
-    return szablon.replace("@SUMA@", suma_skryptu(skrypt)).replace("@SKRYPT@", skrypt)
+    return szablon.replace(ZNACZNIK_SUMY, suma_skryptu(czytaj(root / SKRYPT_RUTYNY)))
 
 
 def rozmiary(tresc: str, root: Path = ROOT) -> list[str]:
@@ -211,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         if stare:
             print(
                 f"NIEAKTUALNY: {', '.join(stare)} różni się od złożenia. "
-                "Uruchom: python3 tools/pulpit_clas5.py (nowa instrukcja rutyny = wklejenie w Cowork)",
+                "Uruchom: python3 tools/pulpit_clas5.py (nowa treść rutyny = nowa treść zadania "
+                "zaplanowanego; wkleja ją użytkownik)",
                 file=sys.stderr,
             )
             return 1

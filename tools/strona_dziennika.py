@@ -1,17 +1,32 @@
 """Stan dziennika CLAS-5 → JSON dla strony „Dziennik CLAS-5” (artefakt claude.ai, podgląd na tablecie).
 
-Uruchamia go codzienna rutyna Cowork (06:30 UTC, po nocnym przebiegu dziennika). Ten plik jest
-WKLEJONY w jej instrukcję i przypięty sumą SHA-256 (instrukcja: tools/rutyna_dziennika.md, składa ją
-tools/pulpit_clas5.py); repo rutyna klonuje tylko jako dane, a wynik zapisuje w bazie strony
-(ArtifactData, kolekcja „dziennik”, dokument „stan”). Zmiana tego pliku = nowa instrukcja do wklejenia
-w Cowork. Tylko biblioteka standardowa — rutyna nie instaluje zależności.
-Czyta wyłącznie origin/master:dziennik/* i commity „Dziennik: przebieg …”; niczego nie zapisuje
-w repo. Ostatnia linia wydruku to gotowe zdanie do powiadomienia: „Dziennik odświeżony: …” albo
-„UWAGA: …” (kontrole a–h; f–g = noga carry z poprawki 12; h = „BŁĄD” w polu ostatniego przebiegu).
-Pusty stan albo błąd gita = kod wyjścia 1 i brak pliku wyjściowego, żeby strona nie dostała pustych
-danych.
+Uruchamia go codzienna rutyna Cowork (04:35 UTC (05:35 w Polsce zimą), po nocnym przebiegu
+dziennika). Rutyna nie ma tego kodu w swojej treści: pobiera ten plik z przypiętego commitu
+(`git cat-file blob <commit>:tools/strona_dziennika.py`) i uruchamia go dopiero wtedy, gdy jego suma
+SHA-256 zgadza się z sumą zapisaną w treści zadania (instrukcja: tools/rutyna_dziennika.md, składa ją
+tools/pulpit_clas5.py). Repo rutyna klonuje tylko jako dane, a wynik zapisuje w bazie strony
+(ArtifactData, kolekcja „dziennik”, dokument „stan”). Zmiana tego pliku dociera do rutyny dopiero
+z nową treścią zadania (nowy commit i nowa suma). Tylko biblioteka standardowa — rutyna nie instaluje
+zależności.
 
-    python3 tools/strona_dziennika.py <klon repo alpha> <plik wyjściowy .json>
+Do UKRYTE_DO (trzeci odczyt; decyzja użytkownika z 2026-12-05) strona pokazuje SAMĄ MECHANIKĘ zapisu:
+czy zapis powstał i o której, czy w serii nie ma dziury, czy wpisy nie zmieniły się wstecz. Stan strony
+(`stan_strony`, format v = 2) składa się wyłącznie z pól stałej DOZWOLONE (każdy tekst po swojej
+formie, funkcja `forma`) i z kluczy stałej UKRYTE, które zostają z wartością null. `main` używa tylko
+tej drogi: nie prosi gita o pliki wyniku (wyniki.csv, x1_wyniki.csv, x1_sygnaly.csv, stan_rynku.csv),
+z sygnaly.csv bierze same daty `as_of`, z carry_wyniki.csv kolumny `date`, `komplet`, `rozliczenia`,
+a z linii logu daty, liczniki i pola o stałej formie. Po UKRYTE_DO nic nie odsłania się samo.
+`build_state` (stary format v = 1, z wynikiem) i stare `checks` zostają bez zmian dla skryptu odczytu
+(backtest/odczyt_dziennika.py) i testów nocnego przebiegu; `main` ich nie woła.
+
+Czyta wyłącznie origin/master:dziennik/* i commity „Dziennik: przebieg …”; niczego nie zapisuje
+w repo. Ostatnia linia wydruku to gotowe zdanie do powiadomienia: „Dziennik odświeżony: dane za
+<data>.” albo „UWAGA: …” (kontrole a, b, d–h; c = próg obsunięcia, wyłączona razem z danymi;
+f–g = noga carry z poprawki 12; h = „BŁĄD” w polu ostatniego przebiegu, sama nazwa pola i wyjątku).
+Kody wyjścia: 0 = stan zapisany; 1 = każdy błąd (pusty stan, błąd gita, zły plik) — na stderr jest
+wtedy tylko „BŁĄD: <nazwa typu wyjątku>”, bez komunikatu, i strona zostaje bez zmian; 2 = złe argumenty.
+
+    python3 -I tools/strona_dziennika.py <klon repo alpha> <plik wyjściowy .json>
 
 Format linii `dziennik/przebiegi.log` pilnuje tests/test_strona_dziennika.py (każda linia z repo
 musi się czytać). Nowe pole dopisane w logu przed „historia zmieniona” czyta się samo; zmiana pól
@@ -467,14 +482,506 @@ def build_state(repo: str, now: datetime) -> tuple[dict, int]:
     return state, len(runs)
 
 
+# ====================================================================== STRONA (format v = 2)
+# Do UKRYTE_DO strona dostaje samą mechanikę zapisu. Stan strony to WYŁĄCZNIE:
+#   DOZWOLONE — ścieżka pola → forma wartości (elementy list mają w ścieżce „[]”),
+#   UKRYTE    — ścieżki, które zostają w stanie zawsze z wartością None (stara strona się nie wywraca).
+# Czego nie ma w żadnej z tych stałych, tego w stanie nie ma (pilnuje `sprawdz_stan`).
+UKRYTE_DO = "2027-09-23"  # trzeci odczyt; po tej dacie nic nie odsłania się samo
+UKRYCIE_DECYZJA = "2026-12-05"  # decyzja użytkownika o ukryciu wyniku
+PO_TERMINIE = "Termin ukrycia wyniku minął; pełna strona wraca tylko decyzją użytkownika."
+INNE = "inne"  # tekst w złej formie (pole rekordu logu, maszyna)
+
+# Formy (nazwy w DOZWOLONE). Każdy tekst sprawdza `forma` — całe pole, `re.fullmatch`.
+#   liczba   liczba całkowita (licznik); ułamków w stanie strony nie ma
+#   prawda   True / False
+#   obiekt, lista   pojemniki (None = brak, np. `last_run` bez przebiegów)
+#   data     RRRR-MM-DD (prawdziwy dzień kalendarza); zła forma → „inne”
+#   czas, czas_min   czas przez `datetime.fromisoformat` i `isoformat` (do sekund / do minut); inaczej None
+#   skrot    skrót commitu, 7–40 znaków szesnastkowych; inaczej None
+#   host     nazwa maszyny z tematu commitu ([A-Za-z0-9._-], do 40 znaków) albo pusty tekst (temat bez
+#            maszyny); inaczej „inne”
+#   stan     pole „stan rynku” linii logu: „+N” (licznik wierszy), „BŁĄD <Nazwa>” (obie formy pisze
+#            backtest/live_journal.py), data, pusty tekst (linia bez pola); inaczej „inne”
+#   carry    pole „carry” linii logu, każdy element (rozdzielony „, ”) osobno: „spóźnione”, „brak pliku”,
+#            „BŁĄD <Nazwa>”; pusty tekst = bez kłopotu; inaczej „inne”
+#   nazwa    nazwa typu wyjątku; inaczej „inne”
+FORMA_DATY = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+FORMA_HOSTA = r"[A-Za-z0-9._-]{1,40}"
+FORMA_SKROTU = r"[0-9a-f]{7,40}"
+FORMA_LICZNIKA = r"\+[0-9]{1,6}"
+# Nazwa wyjątku: identyfikatory rozdzielone kropką. Po kropce musi stać litera albo „_”, więc nazwa
+# nie pomieści zapisu liczby z przecinkiem dziesiętnym (np. „x1.25”).
+FORMA_NAZWY = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
+# Nazwa pola spoza SIDE_FIELDS dla kontroli (h): same litery i pojedyncze spacje, do czterech słów.
+FORMA_POLA = r"[^\W\d_]+(?: [^\W\d_]+){0,3}"
+# Liczniki wpisów X1 z początku pola „X1” linii logu; dalsza część pola (kapitał, obsunięcie) nie wchodzi.
+FORMA_X1 = r"sygnały \+([0-9]+) wyniki \+([0-9]+)(?: .*)?"
+KLOPOTY_CARRY = ("spóźnione", "brak pliku")
+
+# Pola rekordu przebiegu — `last_run` i każdy element `log_tail`.
+REKORD_DOZWOLONE = {
+    "ts": "czas_min",
+    "day": "data",
+    "as_of": "data",
+    "binance": "data",
+    "premia": "data",
+    "sig": "liczba",
+    "res": "liczba",
+    "changed": "liczba",
+    "carry": "carry",
+    "carry_changed": "liczba",
+    "stan": "stan",
+    "x1_sig": "liczba",
+    "x1_res": "liczba",
+}
+REKORD_UKRYTE = ("eq", "dd", "x1", "status")  # kapitał, obsunięcie, tekst pola X1, stan progu
+
+DOZWOLONE = {
+    "v": "liczba",
+    "generated_at": "czas_min",
+    "expected_as_of": "data",
+    "repo": "obiekt",
+    "repo.head": "skrot",
+    "repo.head_ts": "czas",
+    "start": "obiekt",
+    "start.r1": "data",
+    "start.x1": "data",
+    "start.reading": "data",
+    "ukryte_do": "data",
+    "ukrycie_decyzja": "data",
+    "last_run": "obiekt",
+    "log_tail": "lista",
+    "log_tail[]": "obiekt",
+    "log_unparsed": "liczba",
+    "commits": "lista",
+    "commits[]": "obiekt",
+    "commits[].ts": "czas_min",
+    "commits[].date": "data",
+    "commits[].host": "host",
+    "health": "obiekt",
+    "health.last_journal_date": "data",
+    "health.hosts_last_day": "lista",
+    "health.hosts_last_day[]": "host",
+    "health.double_days": "lista",
+    "health.double_days[]": "data",
+    "health.latest_as_of": "data",
+    "health.history_events": "lista",
+    "health.history_events[]": "obiekt",
+    "health.history_events[].ts": "czas_min",
+    "health.history_events[].as_of": "data",
+    "health.history_events[].n": "liczba",
+    "health.history_events[].before_first_result": "prawda",
+    "criteria": "obiekt",
+    "criteria.completeness": "obiekt",
+    "criteria.completeness.days": "liczba",
+    "criteria.completeness.covered": "liczba",
+    "criteria.completeness.missing": "lista",
+    "criteria.completeness.missing[]": "data",
+    "criteria.timeliness": "obiekt",
+    "criteria.timeliness.days": "liczba",
+    "criteria.timeliness.late": "lista",
+    "criteria.timeliness.late[]": "data",
+    "criteria.consistency": "obiekt",
+    "criteria.consistency.events": "liczba",
+    "criteria.consistency.after_first_result": "liczba",
+    "carry": "obiekt",
+    "carry.start": "data",
+    "carry.check_from": "data",
+    "carry.dates": "lista",
+    "carry.dates[]": "data",
+    "carry.settlements": "lista",
+    "carry.settlements[]": "liczba",
+    "carry.complete": "lista",
+    "carry.complete[]": "prawda",
+    "carry.error": "nazwa",
+    "carry.criteria": "obiekt",
+    "carry.criteria.timeliness": "obiekt",
+    "carry.criteria.timeliness.runs": "liczba",
+    "carry.criteria.timeliness.trouble": "liczba",
+    "carry.criteria.timeliness.last_trouble": "obiekt",
+    "carry.criteria.timeliness.last_trouble.ts": "czas_min",
+    "carry.criteria.timeliness.last_trouble.what": "carry",
+    "carry.criteria.completeness": "obiekt",
+    "carry.criteria.completeness.days": "liczba",
+    "carry.criteria.completeness.complete": "liczba",
+    "carry.criteria.completeness.incomplete": "lista",
+    "carry.criteria.completeness.incomplete[]": "data",
+    "carry.criteria.completeness.missing": "lista",
+    "carry.criteria.completeness.missing[]": "data",
+    "carry.criteria.consistency": "obiekt",
+    "carry.criteria.consistency.runs": "liczba",
+    "carry.criteria.consistency.max": "liczba",
+    "carry.criteria.consistency.last": "liczba",
+    "carry.criteria.consistency.prev": "liczba",
+    **{f"{p}.{k}": f for p in ("last_run", "log_tail[]") for k, f in REKORD_DOZWOLONE.items()},
+}
+UKRYTE = (
+    "r1",  # kapitał, obsunięcie, zwroty, mnożniki k
+    "x1",
+    "positions",  # pozycje, ekspozycje, depozyty, zlecenia dnia
+    "market",  # stan rynku (zmienność, r90, trend90)
+    "thresholds",  # progi obsunięcia
+    "daily",  # depozyty i ekspozycje dzienne (strona tego klucza nie czyta)
+    "criteria.margin",
+    "criteria.k_max",
+    "carry.funding",
+    "carry.cost",
+    "carry.net",
+    "carry.cum",
+    *(f"{p}.{k}" for p in ("last_run", "log_tail[]") for k in REKORD_UKRYTE),
+)
+
+
+def _jest_data(tekst: object) -> bool:
+    """Tekst w formie RRRR-MM-DD i prawdziwy dzień kalendarza."""
+    if not isinstance(tekst, str) or not re.fullmatch(FORMA_DATY, tekst):
+        return False
+    try:
+        date.fromisoformat(tekst)
+    except ValueError:
+        return False
+    return True
+
+
+def _blad(tekst: str) -> str:
+    """„BŁĄD <Nazwa>” albo samo „BŁĄD” — z pola linii logu zostaje tylko nazwa typu wyjątku.
+
+    Nazwa to słowo po „BŁĄD ” bez końcowych „:” i „)”, w całości w formie FORMA_NAZWY, i tylko wtedy,
+    gdy na nim pole się kończy albo słowo zamykał „:” lub „)” (formy z live_journal: „BŁĄD <Typ>”,
+    „BŁĄD <Typ>: <komunikat>”, „(x1 BŁĄD <Typ>)”). Komunikat wyjątku nigdy nie przechodzi.
+    """
+    _, _, reszta = tekst.partition(ERROR_MARK)
+    if reszta.startswith(" "):
+        slowo, _, dalej = reszta[1:].partition(" ")
+        nazwa = slowo.rstrip(":)")
+        if re.fullmatch(FORMA_NAZWY, nazwa) and (nazwa != slowo or not dalej):
+            return f"{ERROR_MARK} {nazwa}"
+    return ERROR_MARK
+
+
+def forma(sciezka: str, tekst: object) -> str | None:
+    """Jedyna droga tekstu do stanu strony i do wydruku `main`.
+
+    Całe pole musi pasować (`re.fullmatch`) do formy przypisanej ścieżce w DOZWOLONE; inaczej
+    wychodzi „inne” (dla czasu i skrótu commitu None). Wartość, która nie jest tekstem → None.
+    """
+    rodzaj = DOZWOLONE[sciezka]
+    if not isinstance(tekst, str):
+        return None
+    if rodzaj in ("czas", "czas_min"):
+        try:
+            czas = datetime.fromisoformat(tekst)
+        except ValueError:
+            return None
+        return czas.isoformat(timespec="seconds" if rodzaj == "czas" else "minutes")
+    if rodzaj == "skrot":
+        return tekst if re.fullmatch(FORMA_SKROTU, tekst) else None
+    if rodzaj == "data":
+        return tekst if _jest_data(tekst) else INNE
+    if rodzaj == "host":
+        return tekst if tekst == "" or re.fullmatch(FORMA_HOSTA, tekst) else INNE
+    if rodzaj == "nazwa":
+        return tekst if re.fullmatch(FORMA_NAZWY, tekst) else INNE
+    if rodzaj == "stan":
+        if tekst == "" or _jest_data(tekst) or re.fullmatch(FORMA_LICZNIKA, tekst):
+            return tekst
+        return _blad(tekst) if tekst.startswith(ERROR_MARK) else INNE
+    if rodzaj == "carry":
+        return ", ".join(
+            e if e in KLOPOTY_CARRY else _blad(e) if e.startswith(ERROR_MARK) else INNE
+            for e in (tekst.split(", ") if tekst else [])
+        )
+    raise ValueError("pole bez formy tekstowej")
+
+
+def kolumny(repo: str, nazwa: str, *pola: str) -> list[tuple]:
+    """Wiersze `origin/master:dziennik/<nazwa>` okrojone do kolumn `pola` — reszta pliku nie wychodzi
+    poza tę funkcję. Brak pliku = pusta lista; brak kolumny = KeyError.
+    """
+    return [tuple(w[p] for p in pola) for w in rows(repo, nazwa)]
+
+
+def commity_strony(text: str) -> list[dict]:
+    """Linie `%cI|%s` z git log → commity zapisu dla strony (jak `parse_commits`, ale po formach):
+    czas, który się nie czyta → None; maszyna w złej formie → „inne”; commit z datą, która nie jest
+    dniem kalendarza, pomija.
+    """
+    out = []
+    for line in text.splitlines():
+        ts, _, subj = line.partition("|")
+        m = COMMIT_RE.match(subj.strip())
+        if not m or not _jest_data(m[1]):
+            continue
+        try:
+            utc = datetime.fromisoformat(ts).astimezone(timezone.utc).isoformat(timespec="minutes")
+        except ValueError:
+            utc = None
+        out.append({"ts": utc, "date": m[1], "host": forma("commits[].host", m[2] or "")})
+    return out
+
+
+def rekord_strony(run: dict) -> dict:
+    """Rekord przebiegu (`parse_log`) dla strony: pola z REKORD_DOZWOLONE (teksty po formach), a pola
+    z REKORD_UKRYTE (kapitał, obsunięcie, tekst pola X1, stan progu) zawsze None. `x1_sig`, `x1_res`
+    to same liczniki wpisów z początku pola X1; None, gdy pola nie ma albo zaczyna się inaczej.
+    """
+    p = "log_tail[]."
+    x1 = re.fullmatch(FORMA_X1, run["x1"])
+    rekord = {
+        "ts": forma(p + "ts", run["ts"]),
+        "day": forma(p + "day", run["day"]),
+        "as_of": forma(p + "as_of", run["as_of"]),
+        "binance": forma(p + "binance", run["binance"]),
+        "premia": forma(p + "premia", run["premia"]),
+        "sig": int(run["sig"]),
+        "res": int(run["res"]),
+        "changed": int(run["changed"]),
+        "carry": forma(p + "carry", run["carry"]),
+        "carry_changed": int(run["carry_changed"]),
+        "stan": forma(p + "stan", run["stan"]),
+        "x1_sig": int(x1[1]) if x1 else None,
+        "x1_res": int(x1[2]) if x1 else None,
+    }
+    rekord.update(dict.fromkeys(REKORD_UKRYTE))
+    return rekord
+
+
+def carry_strony(repo: str, runs: list[dict]) -> dict:
+    """Noga carry dla strony: z `carry_wyniki.csv` tylko kolumny `date`, `komplet`, `rozliczenia`
+    oraz pola carry z logu; kryteria liczone jak w `carry_state`. Stawki, koszt i wynik (`funding`,
+    `cost`, `net`, `cum`) zawsze None. Wiersz z datą w złej formie jest pomijany (widać go jako brak
+    dnia). Zły plik nie blokuje strony: te same klucze, listy puste, liczniki 0, a w `error` sama
+    nazwa typu wyjątku (komunikat mógłby nieść wartość z pliku).
+    """
+    carry = {
+        "start": CARRY_START,
+        "check_from": CARRY_CHECK_FROM,
+        "dates": [],
+        "settlements": [],
+        "complete": [],
+        "funding": None,
+        "cost": None,
+        "net": None,
+        "cum": None,
+        "error": None,
+        "criteria": {
+            "timeliness": {"runs": 0, "trouble": 0, "last_trouble": None},
+            "completeness": {"days": 0, "complete": 0, "incomplete": [], "missing": []},
+            "consistency": {"runs": 0, "max": 0, "last": 0, "prev": 0},
+        },
+    }
+    try:
+        wiersze = sorted(
+            (
+                (d, int(float(n)), k == "True")
+                for d, k, n in kolumny(repo, CARRY_CSV, "date", "komplet", "rozliczenia")
+                if _jest_data(d)
+            ),
+            key=lambda w: w[0],
+        )
+    except Exception as exc:  # noqa: BLE001 — noga tylko do zapisu; błąd widać na stronie i w (f)
+        carry["error"] = forma("carry.error", type(exc).__name__)
+        return carry
+    dates = [w[0] for w in wiersze]
+    span = []
+    if dates:
+        d0, d1 = date.fromisoformat(CARRY_START), date.fromisoformat(dates[-1])
+        span = [(d0 + timedelta(days=i)).isoformat() for i in range((d1 - d0).days + 1)]
+    checked = [r for r in runs if r["day"] >= CARRY_CHECK_FROM]
+    trouble = [r for r in checked if r["carry"]]
+    changed = [int(r["carry_changed"]) for r in runs]
+    pre = "carry.criteria.timeliness.last_trouble."
+    carry["dates"] = dates
+    carry["settlements"] = [w[1] for w in wiersze]
+    carry["complete"] = [w[2] for w in wiersze]
+    carry["criteria"] = {
+        "timeliness": {
+            "runs": len(checked),
+            "trouble": len(trouble),
+            "last_trouble": (
+                {
+                    "ts": forma(pre + "ts", trouble[-1]["ts"]),
+                    "what": forma(pre + "what", trouble[-1]["carry"]),
+                }
+                if trouble
+                else None
+            ),
+        },
+        "completeness": {
+            "days": len(dates),
+            "complete": sum(w[2] for w in wiersze),
+            "incomplete": [w[0] for w in wiersze if not w[2]],
+            "missing": sorted(set(span) - set(dates)),
+        },
+        "consistency": {
+            "runs": sum(n > 0 for n in changed),
+            "max": max(changed, default=0),
+            "last": changed[-1] if changed else 0,
+            "prev": changed[-2] if len(changed) > 1 else 0,
+        },
+    }
+    return carry
+
+
+def sprawdz_stan(stan: dict) -> None:
+    """Ostatnia zapora przed zapisem stanu strony. W stanie są WYŁĄCZNIE ścieżki z DOZWOLONE (wartość
+    w swojej formie; liczby tylko całkowite; None = brak) i z UKRYTE (każda obecna, zawsze None).
+    Inaczej ValueError — `main` kończy wtedy kodem 1 i strona zostaje bez zmian.
+    """
+
+    def dzieci(slownik: dict, przedrostek: str) -> None:
+        for u in UKRYTE:
+            klucz = u[len(przedrostek) :]
+            if u.startswith(przedrostek) and "." not in klucz and klucz not in slownik:
+                raise ValueError(f"stan strony: brak ukrytego klucza {u}")
+        for klucz, wartosc in slownik.items():
+            idz(wartosc, f"{przedrostek}{klucz}")
+
+    def idz(wezel: object, sciezka: str) -> None:
+        rodzaj = DOZWOLONE.get(sciezka)
+        if sciezka in UKRYTE:
+            dobre = wezel is None
+        elif rodzaj is None:
+            dobre = False
+        elif wezel is None:
+            dobre = True
+        elif rodzaj == "obiekt":
+            dobre = isinstance(wezel, dict)
+            if dobre:
+                dzieci(wezel, sciezka + ".")
+        elif rodzaj == "lista":
+            dobre = isinstance(wezel, list)
+            if dobre:
+                for element in wezel:
+                    idz(element, sciezka + "[]")
+        elif rodzaj == "liczba":
+            dobre = type(wezel) is int
+        elif rodzaj == "prawda":
+            dobre = type(wezel) is bool
+        else:
+            dobre = isinstance(wezel, str) and forma(sciezka, wezel) == wezel
+        if not dobre:
+            raise ValueError(f"stan strony: pole {sciezka} spoza listy albo w złej formie")
+
+    dzieci(stan, "")
+
+
+def stan_strony(repo: str, now: datetime) -> tuple[dict, int]:
+    """Stan STRONY (format v = 2) z origin/master klonu `repo` na chwilę `now` (UTC)
+    → (stan, liczba przebiegów). Sama mechanika zapisu: pola z DOZWOLONE i klucze z UKRYTE (None).
+
+    Nie woła `build_state` i nie prosi gita o pliki wyniku. Z `sygnaly.csv` bierze tylko `as_of`,
+    z `carry_wyniki.csv` tylko `date`, `komplet`, `rozliczenia`, z logu pola z REKORD_DOZWOLONE.
+    Kryteria mechaniki (ciągłość, terminowość, spójność) mają te same definicje co w `build_state`,
+    więc na czystych danych dają te same liczby. Różnice tylko przy złej formie: wiersz sygnałów
+    z `as_of`, które nie jest datą, jest pomijany (dziura), a przebieg z `as_of` = „inne” nie liczy
+    się do spóźnień.
+    """
+    expected = (now.date() - timedelta(days=1)).isoformat()
+
+    # --- commity zapisu dziennika (maszyny dnia liczone dopiero po formie hosta)
+    log_fmt = ("log", REF, "--grep=^Dziennik: przebieg", "--format=%cI|%s")
+    commits = commity_strony(git(repo, *log_fmt, check=True))
+    by_day: dict[str, set] = {}
+    for c in commits:
+        if c["host"]:
+            by_day.setdefault(c["date"], set()).add(c["host"])
+    last_day = max((c["date"] for c in commits), default=None)
+
+    # --- przebiegi.log: mechanika z rekordów parsera, na stronę idą rekordy okrojone
+    runs, bad_lines = parse_log(git(repo, "show", f"{REF}:dziennik/przebiegi.log"))
+    rekordy = [rekord_strony(r) for r in runs]
+    first_result_ts = next((r["ts"] for r in runs if r["res"] > 0), None)
+
+    # --- sygnały: same daty as_of
+    days = sorted({d for (d,) in kolumny(repo, "sygnaly.csv", "as_of") if _jest_data(d)})
+
+    # --- kryteria mechaniki (README dziennika) — definicje jak w build_state
+    start_asof = date.fromisoformat(R1_START) - timedelta(days=1)
+    exp_days = []
+    if expected >= start_asof.isoformat():
+        span = (date.fromisoformat(expected) - start_asof).days + 1
+        exp_days = [(start_asof + timedelta(days=i)).isoformat() for i in range(span)]
+    missing = [d for d in exp_days if d not in days]
+    first_run_of_day: dict[str, dict] = {}
+    for r in rekordy:
+        first_run_of_day.setdefault(r["day"], r)
+    late = [
+        dd
+        for dd, r in first_run_of_day.items()
+        if r["as_of"] != INNE and (date.fromisoformat(dd) - date.fromisoformat(r["as_of"])).days > 1
+    ]
+    events = [
+        {
+            "ts": rekord["ts"],
+            "as_of": rekord["as_of"],
+            "n": rekord["changed"],
+            # bez żadnego wyniku każde zdarzenie jest sprzed pierwszego wyniku
+            "before_first_result": first_result_ts is None or runs[i]["ts"] < first_result_ts,
+        }
+        for i, rekord in enumerate(rekordy)
+        if rekord["changed"] > 0
+    ]
+
+    state = {
+        "v": 2,
+        "generated_at": forma("generated_at", now.isoformat(timespec="minutes")),
+        "expected_as_of": expected,
+        "repo": {
+            "head": forma("repo.head", git(repo, "rev-parse", "--short", REF, check=True).strip()),
+            "head_ts": forma("repo.head_ts", git(repo, "log", "-1", "--format=%cI", REF).strip()),
+        },
+        "start": {"r1": R1_START, "x1": X1_START, "reading": READING},
+        "ukryte_do": UKRYTE_DO,
+        "ukrycie_decyzja": UKRYCIE_DECYZJA,
+        "thresholds": None,
+        "last_run": rekordy[-1] if rekordy else None,
+        "log_tail": rekordy[-14:],
+        "log_unparsed": bad_lines,
+        "commits": commits[:40],
+        "health": {
+            "last_journal_date": last_day,
+            "hosts_last_day": sorted(by_day.get(last_day, [])),
+            "double_days": sorted(d for d, h in by_day.items() if len(h) > 1),
+            "latest_as_of": days[-1] if days else None,
+            "history_events": events,
+        },
+        "criteria": {
+            "completeness": {
+                "days": len(exp_days),
+                "covered": len(exp_days) - len(missing),
+                "missing": missing,
+            },
+            "timeliness": {"days": len(first_run_of_day), "late": sorted(late)},
+            "consistency": {
+                "events": len(events),
+                "after_first_result": sum(not e["before_first_result"] for e in events),
+            },
+            "margin": None,
+            "k_max": None,
+        },
+        "r1": None,
+        "x1": None,
+        "daily": None,
+        "positions": None,
+        "market": None,
+        "carry": carry_strony(repo, runs),
+    }
+    sprawdz_stan(state)
+    return state, len(runs)
+
+
 def require_nonempty(state: dict) -> None:
-    """Pusty stan (zły klon, zmieniony format plików) nie może nadpisać strony."""
+    """Pusty stan mechaniki (zły klon, zmieniony format plików) nie może nadpisać strony:
+    muszą być przebiegi, daty sygnałów i commity zapisu. Działa na stanie strony (v = 2).
+    """
     empty = [
         name
         for name, part in (
-            ("wyniki R1", state["r1"]["dates"]),
             ("przebiegi", state["log_tail"]),
-            ("sygnały", state["daily"]["as_of"]),
+            ("sygnały", state["health"]["latest_as_of"]),
+            ("commity zapisu", state["commits"]),
         )
         if not part
     ]
@@ -482,6 +989,9 @@ def require_nonempty(state: dict) -> None:
         raise ValueError(f"pusty stan dziennika ({', '.join(empty)}) — strona zostaje bez zmian")
 
 
+# `checks` niżej to kontrole STAREGO formatu (v = 1, z kontrolą (c) i z całym polem w (h)). Zostają
+# bez zmian, bo woła je test nocnego przebiegu (tests/test_live_journal_p13.py). `main` ich nie woła —
+# strona używa `kontrole_strony`.
 def checks(state: dict, record: str = "") -> list[str]:
     """Kontrole a–h (a–e dawniej w treści rutyny); pusta lista = wszystko w porządku.
 
@@ -530,40 +1040,111 @@ def checks(state: dict, record: str = "") -> list[str]:
     return probs
 
 
+def bledy_pol(rekord: str) -> list[tuple[str, str]]:
+    """Pola rekordu logu z „BŁĄD” dla kontroli (h) STRONY → [(nazwa pola, „BŁĄD <Nazwa>” albo „BŁĄD”)].
+
+    Te same pola co `error_fields`, ale bez treści pola (pole X1 niesie kapitał, obsunięcie
+    i komunikat wyjątku). Nazwa pola: z SIDE_FIELDS; z linii logu tylko wtedy, gdy to same litery
+    i pojedyncze spacje, do czterech słów (FORMA_POLA); w każdym innym razie „pole”.
+    """
+    out = []
+    for nazwa, tresc in error_fields(rekord):
+        znana = nazwa in SIDE_FIELDS
+        if not znana and not (re.fullmatch(FORMA_POLA, nazwa) and nazwa.replace(" ", "").isalpha()):
+            nazwa = "pole"
+        out.append((nazwa, _blad(tresc)))
+    return out
+
+
+def _wydruk(sciezka: str, wartosc: object) -> str:
+    """Tekst stanu do linii wydruku — jeszcze raz przez formę; brak albo zła forma czasu → „brak”."""
+    return forma(sciezka, wartosc) or "brak"
+
+
+def kontrole_strony(stan: dict, rekord: str = "") -> list[str]:
+    """Kontrole strony na stanie v = 2: (a), (b), (d)–(h); pusta lista = wszystko w porządku.
+
+    Podają tylko daty, liczniki i nazwy maszyn, po formach. `rekord` = rekord ostatniego przebiegu
+    z `przebiegi.log` (`last_record`) dla (h); bez rekordu (h) nic nie zgłasza.
+    """
+    probs = []
+    zdrowie = stan["health"]
+    latest = _wydruk("health.latest_as_of", zdrowie["latest_as_of"])
+    exp = _wydruk("expected_as_of", stan["expected_as_of"])
+    if latest != exp:
+        probs.append(f"(a) dane za {latest}, oczekiwane za {exp}")
+    after = int(stan["criteria"]["consistency"]["after_first_result"])
+    if after:
+        probs.append(f"(b) historia zmieniona po pierwszym wyniku: {after} raz(y)")
+    # (c) obsunięcie wobec progu i „brak obsunięcia”: wyłączona decyzją z 2026-12-05 do UKRYTE_DO —
+    # razem z danymi, z których korzystała (r1, x1, thresholds są w UKRYTE). Po tej dacie nie wraca sama.
+    hosts = [_wydruk("health.hosts_last_day[]", h) for h in zdrowie["hosts_last_day"]]
+    if len(hosts) > 1:
+        probs.append(f"(d) ostatni dzień zapisało {len(hosts)} maszyn: {', '.join(hosts)}")
+    if stan["log_unparsed"]:
+        probs.append(f"(e) nieczytelne linie przebiegi.log: {int(stan['log_unparsed'])}")
+    car, last = stan.get("carry") or {}, stan.get("last_run") or {}
+    if car.get("error"):
+        nazwa = _wydruk("carry.error", car["error"])
+        probs.append(f"(f) carry: nie da się odczytać {CARRY_CSV} ({nazwa})")
+    if last.get("carry"):
+        probs.append(f"(f) carry: {_wydruk('last_run.carry', last['carry'])}")
+    cons = (car.get("criteria") or {}).get("consistency") or {}
+    ostatnio, poprzednio = int(cons.get("last") or 0), int(cons.get("prev") or 0)
+    if ostatnio > poprzednio:
+        dni = "dniu" if ostatnio == 1 else "dniach"
+        probs.append(
+            f"(g) carry: przeliczenie różni się od zapisu w {ostatnio} {dni} "
+            f"(poprzednio {poprzednio})"
+        )
+    probs += [f"(h) {nazwa}: {blad}" for nazwa, blad in bledy_pol(rekord)]
+    return probs
+
+
 def verdict_line(state: dict, probs: list[str]) -> str:
-    """Jedno zdanie do powiadomienia na telefon."""
+    """Jedno zdanie do powiadomienia na telefon: bez kapitału i bez carry. Po UKRYTE_DO zdrowa linia
+    dostaje zdanie o decyzji użytkownika — nic nie odsłania się samo.
+    """
     if probs:
         return "UWAGA: " + "; ".join(probs) + "."
-    eq = [v for v in state["r1"]["equity"] if v is not None]
-    last = eq[-1] if eq else "brak"
-    cum = [v for v in (state.get("carry") or {}).get("cum", []) if v is not None]
-    carry = f", carry {100 * cum[-1]:+.2f} %" if cum else ""
-    return (
-        f"Dziennik odświeżony: dane za {state['health']['latest_as_of']}, kapitał R1 {last}{carry}."
-    )
+    line = f"Dziennik odświeżony: dane za {_wydruk('health.latest_as_of', state['health']['latest_as_of'])}."
+    if str(state.get("generated_at") or "")[:10] > UKRYTE_DO:
+        line += " " + PO_TERMINIE
+    return line
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Stan strony do pliku + dwie linie wydruku. Kody: 0 = zapisane, 1 = błąd, 2 = złe argumenty.
+
+    Każdy wyjątek daje na stderr tylko „BŁĄD: <nazwa typu>” — komunikat mógłby nieść wartość z pliku.
+    """
+    for strumien in (sys.stdout, sys.stderr):  # `python3 -I` pomija PYTHONIOENCODING i PYTHONUTF8
+        try:
+            strumien.reconfigure(encoding="utf-8")
+        except (AttributeError, ValueError, OSError):
+            pass
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 2:
-        print("Użycie: python3 tools/strona_dziennika.py <klon repo alpha> <plik .json>")
+        print("Użycie: python3 -I tools/strona_dziennika.py <klon repo alpha> <plik .json>")
         return 2
     repo, out_path = args
     try:
-        state, n_runs = build_state(repo, datetime.now(timezone.utc))
+        state, n_runs = stan_strony(repo, datetime.now(timezone.utc))
         require_nonempty(state)
-    except (OSError, RuntimeError, ValueError, KeyError) as exc:
-        print(f"BŁĄD: {type(exc).__name__}: {exc}", file=sys.stderr)
+        record = last_record(git(repo, "show", f"{REF}:dziennik/przebiegi.log"))
+        verdict = verdict_line(state, kontrole_strony(state, record))
+        with open(out_path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, separators=(",", ":"))
+        print(
+            f"OK {out_path}: {os.path.getsize(out_path)} B, "
+            f"as_of {_wydruk('health.latest_as_of', state['health']['latest_as_of'])}, "
+            f"przebiegi {int(n_runs)} (nieprzeczytane {int(state['log_unparsed'])}), "
+            f"head {_wydruk('repo.head', state['repo']['head'])}"
+        )
+        print(verdict)
+    except Exception as exc:  # noqa: BLE001 — każdy błąd: sama nazwa typu, kod 1
+        print(f"BŁĄD: {type(exc).__name__}", file=sys.stderr)
         return 1
-    with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False, separators=(",", ":"))
-    print(
-        f"OK {out_path}: {os.path.getsize(out_path)} B, as_of {state['health']['latest_as_of']}, "
-        f"wyniki {len(state['r1']['dates'])}, przebiegi {n_runs} "
-        f"(nieprzeczytane {state['log_unparsed']}), head {state['repo']['head']}"
-    )
-    record = last_record(git(repo, "show", f"{REF}:dziennik/przebiegi.log"))
-    print(verdict_line(state, checks(state, record)))
     return 0
 
 
