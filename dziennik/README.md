@@ -612,6 +612,32 @@ odtworzy starych wartości; nie obejmuje zdarzeń sprzed pierwszego przebiegu z 
 z licznikiem, zepsuty plik danych i zepsuty ślad, pełny przebieg na danych syntetycznych. Bez testu leakage: ślad nie jest
 cechą i nie wchodzi do żadnego rachunku. **Odwrót:** usunięcie wywołania `trace_error` z `run()`; plik śladu zostaje.
 
+## Poprawka 15 (2026-12-31, decyzja użytkownika z 2026-12-25): kontrola kompletności serii premii
+
+**Po co.** Reguła premii Coinbase porównuje średnią z 7 i z 90 dni, ale średnie liczą się po WIERSZACH, nie po dniach
+kalendarza (`backtest/run_coinbase_cp1.py::premium_signal`). Gdy w danych brakuje jednego dnia, okno po cichu sięga o dzień
+dalej wstecz i nikt się o tym nie dowiaduje.
+
+**Co się zmienia.** Przebieg sprawdza, czy seria premii ma wartość na każdy dzień kalendarza od swojego początku do `as_of`.
+Gdy dnia brakuje, linia `przebiegi.log` dostaje pole „seria premii BŁĄD brak dni N: data, data”, przed „historia
+zmieniona” (i za polem „ślad …”, jeśli jest). W logu stoi najwyżej 10 najnowszych dni i pełna liczba N; wydruk przebiegu
+podaje wszystkie. Gdy nic nie brakuje, linia logu jest taka jak dotąd. „BŁĄD” w polu zapala kontrolę (h) strony.
+
+**Co się NIE zmienia.** Sposób liczenia średnich, znak reguły, pozycje, wyniki i pliki CSV: ta poprawka tylko zgłasza.
+Zmiana rachunku byłaby zmianą reguły i wymagałaby osobnej decyzji.
+
+**Jak czytać.** (1) Brak dnia w środku serii to brak świecy Coinbase albo świecy spot Binance z 16:00 — która z nich, mówi
+liczba wierszy obu plików w `slad_wejscia.csv` (poprawka 14). (2) Dzień brakujący na końcu serii nie trafia do tego pola:
+wtedy cały dziennik liczy się za wcześniejszy dzień i zgłasza to istniejąca kontrola świeżości (a). (3) Dziura, której
+giełda nigdy nie uzupełni, będzie zgłaszana co noc, dopóki jest w pobieranych danych.
+
+**Błąd samej kontroli** nie zatrzymuje dziennika: pole ma wtedy treść „seria premii BŁĄD <typ>”.
+
+**Testy:** `tests/test_journal_inputs.py` — zgłoszone dni to dokładnie dni usunięte z serii (`hypothesis`), pusta wartość
+liczy się jak brak, dni po `as_of` się nie liczą, skrócona lista w logu, pełny przebieg z dziurą w Coinbase i w spot:
+data w logu, a pliki dziennika bajt w bajt takie jak bez kontroli. Bez testu leakage: kontrola nie jest cechą i nie wchodzi
+do rachunku. **Odwrót:** usunięcie wywołania `premium_gap` z `run()`.
+
 ## Przeniesienie na serwer (2026-09-24, decyzja użytkownika: „tak, przenosimy dziennik”)
 
 Reguły, kod i pliki — bez zmian; zmienia się tylko maszyna (serwer Linux w Polsce działa całą dobę).

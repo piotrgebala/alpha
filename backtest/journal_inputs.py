@@ -1,5 +1,6 @@
 """
-journal_inputs.py — dane WEJŚCIOWE dziennika papierowego: ślad każdego przebiegu (poprawka 14).
+journal_inputs.py — dane WEJŚCIOWE dziennika papierowego: ślad każdego przebiegu (poprawka 14)
+i kontrola kompletności serii premii Coinbase (poprawka 15).
 
 Po co: gdy przeliczenie różni się od zapisu („historia zmieniona”), dziennik ma stare i nowe wyniki,
 ale nie ma starych danych wejściowych — nocne pobranie nadpisuje pliki w `data/raw/live/`. Ślad
@@ -17,8 +18,12 @@ wierszy (`rodzaj`):
 - `roznica` — tylko gdy licznik „historia zmieniona” > 0: jedno pole na wiersz (`plik` dziennika, `klucz`
   wiersza, `kolumna`), BEZ wartości starej i nowej.
 
-Ślad nie jest wejściem żadnego rachunku: nie wpływa na pozycje, wyniki ani licznik, a jego błąd nie
-zatrzymuje dziennika.
+Kontrola premii (`missing_days`, `premium_gap`): średnie premii liczą się po WIERSZACH, więc brak
+jednego dnia po cichu przesuwa okno. Kontrola tylko zgłasza brakujące dni w logu — rachunek średnich
+(`run_coinbase_cp1.premium_signal`) zostaje bez zmian, bo jego zmiana byłaby zmianą reguły.
+
+Ani ślad, ani kontrola nie są wejściem żadnego rachunku: nie wpływają na pozycje, wyniki ani licznik,
+a ich błąd nie zatrzymuje dziennika.
 
 Testy: `tests/test_journal_inputs.py`.
 """
@@ -52,6 +57,7 @@ ERROR = "BŁĄD"
 TIME_COLS = ("open_time", "timestamp", "date")  # kolumna czasu: świece / rozliczenia i spot / F&G
 SUM_LEN = 16  # pierwsze 16 znaków szesnastkowych sha256 (64 bity) — dość do porównań, mniejszy plik
 COINBASE_FILE = "coinbase_BTC-USD_1d.parquet"
+GAP_DAYS_IN_LOG = 10  # tyle najnowszych brakujących dni wypisuje linia logu (liczba jest pełna)
 
 
 # ------------------------------------------------------------------ poprawka 14: ślad danych wejściowych
@@ -200,3 +206,34 @@ def trace_error(
         return append_trace(path, live_dir, started, as_of, changes)
     except Exception as exc:  # noqa: BLE001 — ślad jest dodatkiem, dziennik jest już zapisany
         return f"{ERROR} {type(exc).__name__}"
+
+
+# ------------------------------------------------------------------ poprawka 15: kompletność serii premii
+def missing_days(prem: pd.Series, as_of: pd.Timestamp) -> pd.DatetimeIndex:
+    """
+    Dni kalendarza bez wartości premii: od pierwszego dnia serii do `as_of` włącznie, rosnąco. Dzień
+    z pustą wartością (NaN) też jest brakiem. Pusta seria nie ma początku, więc nie ma też braków.
+    """
+    days = prem.dropna().index.normalize().unique()
+    days = days[days <= as_of]
+    if not len(days):
+        return days
+    return pd.date_range(days.min(), as_of, freq="D").difference(days)
+
+
+def premium_gap(prem: pd.Series, as_of: pd.Timestamp) -> tuple[str | None, str]:
+    """
+    (pole logu, linia wydruku) dla brakujących dni premii; komplet dni → (None, ""). Pole: „BŁĄD brak
+    dni N: ” i najnowsze dni (do `GAP_DAYS_IN_LOG`); wydruk podaje wszystkie. Błąd samej kontroli też
+    trafia do pola i nie zatrzymuje dziennika.
+    """
+    try:
+        days = [d.date().isoformat() for d in missing_days(prem, as_of)]
+    except Exception as exc:  # noqa: BLE001 — kontrola jest dodatkiem do przebiegu
+        return f"{ERROR} {type(exc).__name__}", f"kontrola nie działa ({type(exc).__name__})"
+    if not days:
+        return None, ""
+    shown = ", ".join(days[-GAP_DAYS_IN_LOG:])
+    if len(days) > GAP_DAYS_IN_LOG:
+        shown = f"…, {shown}"
+    return f"{ERROR} brak dni {len(days)}: {shown}", f"brak dni {len(days)}: {', '.join(days)}"

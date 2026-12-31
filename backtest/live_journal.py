@@ -60,6 +60,8 @@ Zasady zapisu (`dziennik/`):
   każdym przebiegu odcisk każdego pliku z `data/raw/live/` (liczba wierszy, pierwsza i ostatnia data,
   suma kontrolna), a gdy „historia zmieniona” > 0 — także lista pól, które się różnią (plik, klucz,
   kolumna), bez wartości. Pole logu „ślad BŁĄD …” tylko przy błędzie; błąd nie zatrzymuje dziennika.
+- poprawka 15 — linia logu zgłasza dni, których brakuje w serii premii Coinbase („seria premii BŁĄD
+  brak dni N: …”), tylko gdy ich brakuje; średnie premii liczą się jak dotąd, po wierszach.
 
     PYTHONUTF8=1 py -m backtest.live_journal              # pobranie danych + zapis
     PYTHONUTF8=1 py -m backtest.live_journal --bez-pobierania
@@ -85,7 +87,7 @@ from backtest.journal_carry import (
     carry_costs,
     carry_rows,
 )
-from backtest.journal_inputs import TRACE_CSV, trace_error
+from backtest.journal_inputs import TRACE_CSV, premium_gap, trace_error
 from backtest.journal_strategies import build as build_strategies
 from backtest.journal_strategies import summarize as summarize_strategies
 from backtest.journal_strategies import to_rows as strategy_rows
@@ -1951,6 +1953,11 @@ def run(fetch: bool = True, live_dir: Path = LIVE_DIR, journal_dir: Path = JOURN
     if trace_err:
         summary += f"\n  UWAGA: ślad danych wejściowych ({TRACE_CSV}): {trace_err}"
     in_log = f" | ślad {trace_err}" if trace_err else ""  # poprawka 14: tylko przy błędzie
+    # poprawka 15: brakujący dzień premii tylko zgłaszamy — średnie liczą się jak dotąd, po wierszach
+    gap_log, gap_text = premium_gap(data["premium"], as_of)
+    if gap_log:
+        summary += f"\n  UWAGA: seria premii Coinbase: {gap_text}"
+        in_log += f" | seria premii {gap_log}"
     ca_log = carry_log(ca_flag, ca_days)  # poprawka 12: tylko przy kłopocie albo zmianach
     p13_log = halt_log(
         p13_entries, p13_missing, p13_err, **p13_extra

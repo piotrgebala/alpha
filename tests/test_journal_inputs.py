@@ -281,3 +281,68 @@ def test_run_survives_trace_failure(env, tmp_path):
     want = {p.name: p.read_bytes() for p in (tmp_path / "ok").glob("*.csv")}
     want.pop(ji.TRACE_CSV)
     assert got == want
+
+
+# ------------------------------------------------------------------ poprawka 15: kompletność serii premii
+def _prem(days: pd.DatetimeIndex) -> pd.Series:
+    return pd.Series(np.linspace(-1e-3, 1e-3, len(days)), index=days)
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.integers(3, 200), st.sets(st.integers(1, 198), max_size=25))
+def test_missing_days_are_exactly_the_removed_ones(n, holes):
+    """Zgłoszone dni = dni usunięte ze środka serii; dzień z NaN to też brak."""
+    full = pd.date_range("2026-01-01", periods=n, freq="D", tz="UTC")
+    holes = sorted(h for h in holes if h < n - 1)
+    prem = _prem(full)
+    assert list(ji.missing_days(prem.drop(full[holes]), full[-1])) == list(full[holes])
+    prem.iloc[holes] = np.nan
+    assert list(ji.missing_days(prem, full[-1])) == list(full[holes])
+
+
+def test_missing_days_up_to_as_of_only():
+    full = pd.date_range("2026-01-01", periods=30, freq="D", tz="UTC")
+    prem = _prem(full).drop(full[[20, 28]])
+    assert list(ji.missing_days(prem, full[25])) == [
+        full[20]
+    ]  # dziura po as_of nie dotyczy przebiegu
+    assert list(ji.missing_days(prem.iloc[:15], full[16])) == list(full[15:17])  # brak na końcu
+    assert not len(ji.missing_days(prem.iloc[:0], full[5]))
+
+
+def test_premium_gap_text():
+    full = pd.date_range("2026-01-01", periods=60, freq="D", tz="UTC")
+    assert ji.premium_gap(_prem(full), full[-1]) == (None, "")
+    log, text = ji.premium_gap(_prem(full).drop(full[[5, 40]]), full[-1])
+    assert log == "BŁĄD brak dni 2: 2026-01-06, 2026-02-10" and text == log.removeprefix("BŁĄD ")
+    log, text = ji.premium_gap(_prem(full).drop(full[10:25]), full[-1])  # długa lista: log skrócony
+    assert log.startswith("BŁĄD brak dni 15: …, 2026-01-16, ") and log.count("2026-") == 10
+    assert text.startswith("brak dni 15: 2026-01-11, ") and text.count("2026-") == 15
+    log, text = ji.premium_gap(pd.Series([1.0], index=["x"]), full[-1])  # błąd kontroli ≠ wyjątek
+    assert log == "BŁĄD AttributeError" and "nie działa" in text
+
+
+@pytest.mark.parametrize("name", [ji.COINBASE_FILE, "spot_BTC-USDT_8h.parquet"])
+def test_run_reports_missing_premium_day(env, tmp_path, monkeypatch, name):
+    """Brak dnia w Coinbase albo w spot: data w logu i na wydruku; pliki dziennika jak bez kontroli."""
+    src, jdir = env
+    text, line = _run(src, tmp_path / "komplet")
+    assert "seria premii" not in line and "seria premii" not in text
+    df = pd.read_parquet(src / name)
+    times = pd.to_datetime(df["open_time" if "open_time" in df else "timestamp"], utc=True)
+    day = times.max().normalize() - 20 * DAY
+    df[times.dt.normalize() != day].to_parquet(src / name, index=False)
+    text, line = _run(src, jdir)
+    want = f"BŁĄD brak dni 1: {day.date()}"
+    assert line.endswith(f" | seria premii {want} | historia zmieniona: 0")
+    assert f"UWAGA: seria premii Coinbase: brak dni 1: {day.date()}" in text
+    assert sd.LOG_RE.match(line) and sd.error_fields(line) == [("seria premii", want)]
+    assert sd.bledy_pol(line) == [("seria premii", "BŁĄD")]
+    # bez kontroli: te same pliki dziennika bajt w bajt i ta sama linia poza polem premii
+    monkeypatch.setattr(lj, "premium_gap", lambda prem, as_of: (None, ""))
+    _, plain = _run(src, tmp_path / "bez")
+    assert _records(tmp_path / "bez") == _records(jdir)
+    assert (
+        plain[19:].split(" | ", 1)[1]
+        == line[19:].replace(f" | seria premii {want}", "").split(" | ", 1)[1]
+    )
