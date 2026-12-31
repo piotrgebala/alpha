@@ -500,7 +500,9 @@ def _run(src, jdir, monkeypatch, od=START):
 
 
 def _files(jdir: Path) -> dict[str, bytes]:
-    return {p.name: p.read_bytes() for p in sorted(jdir.glob("*.csv"))}
+    # poprawka 14: ślad ma czas przebiegu w każdym wierszu, więc z założenia różni się między przebiegami
+    names = (p for p in sorted(jdir.glob("*.csv")) if p.name != lj.TRACE_CSV)
+    return {p.name: p.read_bytes() for p in names}
 
 
 def test_run_without_event_is_byte_identical_to_disabled(dirs, tmp_path, monkeypatch):

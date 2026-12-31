@@ -563,6 +563,55 @@ zapisu, cena mark pobierana tylko dla zdarzeń nierozliczonych) i pola „rozlic
 przebiegami t i t+k w pięciu scenariuszach, wzmocnione własności (b) i (c). (3) R7 porównuje członków koszyka
 z kolumnami panelu cen (plik pusty po pustej odpowiedzi giełdy też daje alarm).
 
+## Poprawka 14 (2026-12-31, decyzja użytkownika z 2026-12-25 — „tak” na trzy poprawki z raportu o alarmie): ślad danych wejściowych
+
+**Po co.** Alarm „historia zmieniona” z grudnia 2026 (`docs/dziennik_historia_zmieniona_2026-12.md`) mówił tylko, ILE pól
+różni się od zapisu. Nie mówił, które to pola ani który plik wejściowy się zmienił, a nocne pobranie nadpisuje pliki
+w `data/raw/live`, więc po fakcie nie było czego porównać. Od tej poprawki odpowiedź zostaje w gicie.
+
+**Co się zmienia.** Na końcu przebiegu `live_journal.run` dopisuje wpis do nowego pliku `dziennik/slad_wejscia.csv`
+(moduł `backtest/journal_inputs.py`). Reguły, pozycje, wyniki, licznik „historia zmieniona” i wszystkie dotychczasowe
+pliki — bez zmian. Kolumny: `przebieg` (początek przebiegu UTC, do sekundy — jak początek linii `przebiegi.log`),
+`as_of`, `rodzaj`, `plik`, `klucz`, `kolumna`, `wierszy`, `od`, `do`, `suma`, `historia`, `wierszy_poprz_zakres`.
+
+- **`rodzaj = seria`** — jeden wiersz na każdy plik `*.parquet` z danych przebiegu (świece i funding każdej monety,
+  Coinbase, spot, Fear & Greed, carry, cena mark, statusy): `wierszy`, `od`, `do`, `suma` (pierwsze 16 znaków sha256
+  z treści). Świeca Coinbase z trwającego dnia nie wchodzi, bo dziennik też jej nie używa. Plik statusów nie ma osi
+  czasu, więc `od` i `do` są puste. Plik nieczytelny ma „BŁĄD <typ>” zamiast sumy.
+- **`historia` i `wierszy_poprz_zakres`** — dodane ponad listę z decyzji, bo bez nich ślad nie spełnia celu: każdej nocy
+  dochodzi nowy dzień, więc suma całej serii zmienia się zawsze i dwóch nocy nie da się porównać. Dlatego przebieg liczy
+  też sumę dla zakresu dat z POPRZEDNIEGO wpisu tej serii: „bez zmian”, „zmieniona” albo „nowa seria”; druga kolumna mówi,
+  ile wierszy ma dziś tamten zakres.
+- **`rodzaj = roznica`** — tylko gdy licznik jest większy od zera: jedno pole na wiersz (`plik` dziennika, `klucz` wiersza,
+  `kolumna`), bez wartości starej i nowej. Wierszy jest dokładnie tyle, ile wynosi licznik. Różnice carry mają własne pole
+  logu i do licznika nie wchodzą, więc tu ich nie ma.
+
+**Jak czytać po alarmie.** (1) Wiersze `seria` tego przebiegu z `historia = zmieniona` wskazują plik wejściowy. (2) Gdy
+`wierszy_poprz_zakres` jest mniejsze niż `wierszy` z poprzedniego wpisu tej serii — ubył dzień; gdy równe — ta sama
+liczba dni, ale inna wartość. (3) Wiersze `roznica` mówią, których zapisów to dotknęło. (4) Różnice są, a żadna seria nie
+jest „zmieniona” — zmienił się kod albo biblioteka, nie dane. Ta sama różnica pokazuje się co noc od nowa, a „zmieniona”
+tylko w noc, w którą dane się zmieniły: szukaj pierwszej nocy z danym licznikiem.
+
+**Tylko dopisywanie.** Jedyny zapis to otwarcie w trybie „a” (dopisywanie na końcu); test właściwości sprawdza, że po
+każdym przebiegu stara treść jest dokładnym początkiem nowej. Plik zapisuje do gita ten sam automat co resztę
+(`zapisz_do_gita.sh` bierze `dziennik/*.csv`).
+
+**Błąd śladu nie zatrzymuje dziennika.** Ślad powstaje po zapisaniu wszystkich plików; gdy sam nie da się zapisać albo
+odczytać, linia logu dostaje pole „ślad BŁĄD …” przed „historia zmieniona” (zapala kontrolę (h) strony). Bez błędu linia
+logu jest taka jak przed poprawką.
+
+**Rozmiar.** Wiersz ma około 115 bajtów, a plików z danymi jest około 700 (świece, funding i cena mark każdej monety),
+więc przebieg dopisuje około 80 kB, czyli około 30 MB rocznie. Przy alarmie dochodzi jeden wiersz na różniące się pole.
+GitHub nie przyjmuje plików ponad 100 MB: po około trzech latach plik trzeba będzie podzielić (osobna decyzja).
+
+**Czego ślad nie powie.** Nie wskaże dnia, w którym zmieniła się wartość (tylko serię i to, czy ubył wiersz); nie
+odtworzy starych wartości; nie obejmuje zdarzeń sprzed pierwszego przebiegu z tą poprawką.
+
+**Testy:** `tests/test_journal_inputs.py` — czułość sumy na każdą pojedynczą zmianę (`hypothesis`), nowy dzień / ubytek dnia
+/ inna wartość, plik tylko dopisywany (`hypothesis`), brak wartości w wierszach `roznica`, zgodność liczby wierszy
+z licznikiem, zepsuty plik danych i zepsuty ślad, pełny przebieg na danych syntetycznych. Bez testu leakage: ślad nie jest
+cechą i nie wchodzi do żadnego rachunku. **Odwrót:** usunięcie wywołania `trace_error` z `run()`; plik śladu zostaje.
+
 ## Przeniesienie na serwer (2026-09-24, decyzja użytkownika: „tak, przenosimy dziennik”)
 
 Reguły, kod i pliki — bez zmian; zmienia się tylko maszyna (serwer Linux w Polsce działa całą dobę).
@@ -653,6 +702,10 @@ baterii, limit 3 h, jedna instancja naraz. Przebieg jest idempotentny — ponowi
   w `transakcje.csv` powodem „wycofanie” i ceną z rejestru; w `przebiegi.log` pola „wstrzymane: …” i pola z „BŁĄD”
   tylko przy zdarzeniu albo błędzie. Poza gitem, w `data/raw/live`: `binance_status.parquet` (status każdego
   kontraktu) i `binance_mark_daily.parquet` (cena mark monet ze wstrzymaniem).
+- `slad_wejscia.csv` (poprawka 14, od pierwszego przebiegu po niej) — ślad danych wejściowych, plik tylko do
+  dopisywania: po każdym przebiegu jeden wiersz `seria` na plik z `data/raw/live` (liczba wierszy, pierwsza i ostatnia
+  data, suma kontrolna, porównanie z poprzednim wpisem), a przy „historia zmieniona” > 0 po jednym wierszu `roznica`
+  na każde pole różne od zapisu (plik, klucz wiersza, kolumna), bez wartości. Bez wpływu na pozycje i wyniki.
 
 ## Progi (zapisane z góry)
 

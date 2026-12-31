@@ -1025,6 +1025,7 @@ def test_p11_errors_do_not_stop_journal_nor_touch_other_files(tmp_path, monkeypa
     ]
     p11 = {"rozbicie.csv", "fazy.csv", "koszyk.csv"}
     assert not any((bad / f).exists() for f in p11)
+    p11.add(lj.TRACE_CSV)  # poprawka 14: ślad ma w wierszach czas przebiegu — porównanie bez niego
     others = sorted(p.name for p in ok.glob("*.csv") if p.name not in p11)
     assert len(others) >= 9
     for f in others:

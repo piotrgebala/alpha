@@ -56,6 +56,10 @@ Zasady zapisu (`dziennik/`):
   zdarzenia ustalone przy pierwszym zapisie i potem niezmienne. Pola logu „wstrzymane: …”,
   „rozliczenie BŁĄD …”, „rejestr rozliczeń BŁĄD …”, „cena mark BŁĄD …” i „pliki świec BŁĄD …” tylko
   przy zdarzeniu albo błędzie.
+- `slad_wejscia.csv` (poprawka 14) — ślad danych wejściowych (`journal_inputs`), TYLKO dopisywany: po
+  każdym przebiegu odcisk każdego pliku z `data/raw/live/` (liczba wierszy, pierwsza i ostatnia data,
+  suma kontrolna), a gdy „historia zmieniona” > 0 — także lista pól, które się różnią (plik, klucz,
+  kolumna), bez wartości. Pole logu „ślad BŁĄD …” tylko przy błędzie; błąd nie zatrzymuje dziennika.
 
     PYTHONUTF8=1 py -m backtest.live_journal              # pobranie danych + zapis
     PYTHONUTF8=1 py -m backtest.live_journal --bez-pobierania
@@ -81,6 +85,7 @@ from backtest.journal_carry import (
     carry_costs,
     carry_rows,
 )
+from backtest.journal_inputs import TRACE_CSV, trace_error
 from backtest.journal_strategies import build as build_strategies
 from backtest.journal_strategies import summarize as summarize_strategies
 from backtest.journal_strategies import to_rows as strategy_rows
@@ -1903,6 +1908,26 @@ def run(fetch: bool = True, live_dir: Path = LIVE_DIR, journal_dir: Path = JOURN
     # zmiany carry NIE wchodzą do wspólnego licznika (kryterium 2 głównego dziennika, kontrola (b)
     # strony) — mają własne pole „carry zmiany N” (`carry_log`), a daty są w wydruku carry
     changed = ch_rz + ch_sig + ch_res + ch_x1 + ch_st + ch_fg + ch_tr + ch_rb + ch_fz + ch_ks
+    # poprawka 14: ślad danych wejściowych — po wszystkich plikach dziennika, niczego w nich nie zmienia;
+    # listy per plik to dokładnie składniki `changed` (bez carry, które ma własne pole)
+    trace_err = trace_error(
+        journal_dir / TRACE_CSV,
+        live_dir,
+        started,
+        as_of,
+        {
+            SETTLE_CSV: ch_rz,
+            "sygnaly.csv": ch_sig,
+            "wyniki.csv": ch_res,
+            **(engines.get("x1_zmiany", {}) if ch_x1 else {}),
+            "stan_rynku.csv": ch_st,
+            "fng.csv": ch_fg,
+            "transakcje.csv": ch_tr,
+            "rozbicie.csv": ch_rb,
+            "fazy.csv": ch_fz,
+            "koszyk.csv": ch_ks,
+        },
+    )
     late = (started.normalize() - as_of).days > 1
     summary = (
         summarize(pos, k, as_of, eq, dd, status, late, changed, last)
@@ -1923,6 +1948,9 @@ def run(fetch: bool = True, live_dir: Path = LIVE_DIR, journal_dir: Path = JOURN
     p13_text = summarize_halts(p13_entries, p13_missing, p13_err, **p13_extra)
     if p13_text:
         summary += "\n" + p13_text
+    if trace_err:
+        summary += f"\n  UWAGA: ślad danych wejściowych ({TRACE_CSV}): {trace_err}"
+    in_log = f" | ślad {trace_err}" if trace_err else ""  # poprawka 14: tylko przy błędzie
     ca_log = carry_log(ca_flag, ca_days)  # poprawka 12: tylko przy kłopocie albo zmianach
     p13_log = halt_log(
         p13_entries, p13_missing, p13_err, **p13_extra
@@ -1934,7 +1962,7 @@ def run(fetch: bool = True, live_dir: Path = LIVE_DIR, journal_dir: Path = JOURN
         f"X1 sygnały +{n_sig_x1} wyniki +{n_res_x1} kapitał {eq_x1:.4f} "
         f"obsunięcie {100 * dd_x1:.1f}% {status_x1} | stan rynku {st_txt} | F&G {fg_txt} | "
         f"transakcje {tr_txt} | opisy strategii {str_txt} | rozbicie {rb_txt} | fazy {fz_txt} | "
-        f"koszyk {ks_txt}{p13_log}{ca_log} | historia zmieniona: {len(changed)}\n"
+        f"koszyk {ks_txt}{p13_log}{ca_log}{in_log} | historia zmieniona: {len(changed)}\n"
     )
     journal_dir.mkdir(parents=True, exist_ok=True)
     with open(journal_dir / "przebiegi.log", "a", encoding="utf-8") as f:
@@ -2003,6 +2031,8 @@ def run_x1(
     n_res, ch_res = append_rows(journal_dir / "x1_wyniki.csv", res_x1, ["date"], ["r_x1"])
     if engines is not None:
         engines.update(x1_phases=phases, x1_res=res_x1)
+        # poprawka 14: te same różnice co w zwracanej liście, z podziałem na pliki (do śladu)
+        engines["x1_zmiany"] = {"x1_sygnaly.csv": ch_sig, "x1_wyniki.csv": ch_res}
     dd = float(res_x1["drawdown"].iloc[-1]) if len(res_x1) else 0.0
     eq = float(res_x1["equity"].iloc[-1]) if len(res_x1) else 1.0
     return n_sig, n_res, ch_sig + ch_res, eq, dd, pos_x1

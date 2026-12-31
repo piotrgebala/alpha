@@ -430,7 +430,8 @@ def test_carry_error_does_not_stop_journal_nor_touch_other_files(tmp_path, live_
     # strona dziennika: błąd carry zgłasza (f) z pola „carry”, kontrola (h) go pomija
     assert runs[0]["carry"] == "BŁĄD RuntimeError" and sd.error_fields(log[0]) == []
     assert not (tmp_path / "blad" / jc.CARRY_CSV).exists()
-    others = sorted(p.name for p in (tmp_path / "ok").glob("*.csv") if p.name != jc.CARRY_CSV)
+    skip = {jc.CARRY_CSV, lj.TRACE_CSV}  # ślad (poprawka 14) ma w wierszach czas przebiegu
+    others = sorted(p.name for p in (tmp_path / "ok").glob("*.csv") if p.name not in skip)
     assert len(others) >= 12
     for name in others:
         assert (tmp_path / "ok" / name).read_bytes() == (
