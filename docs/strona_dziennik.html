@@ -172,6 +172,9 @@ const HOSTS = { dantey1: "serwer", pitgeb: "Twój komputer" };
 // Wynik dziennika jest ukryty decyzją użytkownika (HIDE_DECISION) do 3. odczytu (HIDE_UNTIL). Strona nie czyta
 // ze stanu żadnego pola wyniku — także wtedy, gdy stan je zawiera — i po tej dacie niczego sama nie odsłania.
 const HIDE_UNTIL = "2027-09-23", HIDE_DECISION = "2026-12-05";
+// Najbliższy odczyt dziennika = ostatni dzień wyniku, który do niego wchodzi (dziennik/README.md: 182. dzień).
+// Stoi tutaj, a nie w danych: pole start.reading ze skryptu to pierwszy odczyt (2026-12-25), już miniony.
+const NEXT_READING = "2027-03-24";
 
 // --- Składanie HTML. Każda wstawka ${…} w h`…` przechodzi przez esc(); bez zmian wchodzą tylko gotowe
 // fragmenty: wynik innego h`…` albo raw(stała z tego pliku). Tekst z danych nie trafia do HTML inną drogą.
@@ -196,6 +199,7 @@ const stamp = iso => { const t = typeof iso === "string" && TIME_RE.test(iso) ? 
 const MONTHS = ["stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca", "sierpnia", "września", "października", "listopada", "grudnia"];
 const longDate = iso => { if (!isDate(iso)) return "—"; const [, m, d] = iso.split("-").map(Number); return MONTHS[m - 1] ? `${d} ${MONTHS[m - 1]}` : "—"; };
 const short = iso => isDate(iso) ? `${iso.slice(8)}.${iso.slice(5, 7)}` : "—";
+const fullDate = iso => isDate(iso) ? `${short(iso)}.${iso.slice(0, 4)}` : "—";
 const shortList = (xs, max = 8) => xs.slice(0, max).map(short).join(", ") + (xs.length > max ? ` i jeszcze ${xs.length - max}` : "");
 const warsawDay = t => new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Warsaw" }).format(t);
 const hm = t => new Intl.DateTimeFormat("pl-PL", { timeZone: "Europe/Warsaw", hour: "2-digit", minute: "2-digit" }).format(t);
@@ -231,12 +235,12 @@ function verdict(D) {
   if (!isDate(H.latest_as_of) || H.latest_as_of !== D.expected_as_of) return ["bad", `Dziennik nie policzył się za ${longDate(D.expected_as_of)}`, "Ostatnie obliczenie jest starsze, niż powinno.", "sprawdź, czy serwer działa i czy zapisuje dziennik do repo."];
   const after = count(C.consistency.after_first_result);
   if (after == null) return ["warn", "Nie da się odczytać licznika zmian wstecz", "Nie wiadomo, czy dane policzone od nowa zgadzają się z zapisem.", "sprawdź zadanie odświeżania strony w zaplanowanych zadaniach."];
-  if (after) return ["bad", "Zapis dziennika jest nietknięty, różnią się dane wejściowe policzone od nowa", `${zdarzenia(after)} od pierwszego wyniku. Ta sama różnica liczona co noc od nowa to jedno zdarzenie.`, "trzeba znaleźć przyczynę przed odczytem 25 grudnia."];
+  if (after) return ["bad", "Zapis dziennika jest nietknięty, różnią się dane wejściowe policzone od nowa", `${zdarzenia(after)} od pierwszego wyniku. Ta sama różnica liczona co noc od nowa to jedno zdarzenie.`, `trzeba znaleźć przyczynę przed odczytem ${fullDate(NEXT_READING)}.`];
   if (arr(H.hosts_last_day).length > 1) return ["warn", "Wszystko działa, ale dziennik policzyły dwie maszyny", `${longDate(H.last_journal_date)} obliczenie zrobił i serwer, i Twój komputer.`, "nic, jeśli od następnej nocy liczy już tylko serwer."];
   if (car?.error) return ["warn", "Nie da się odczytać zapisu carry", `Plik z zapisem osobnej nogi carry ma nieoczekiwany kształt${errName(car.error)}. Reszta dziennika liczy się normalnie.`, "sprawdź plik carry_wyniki.csv i najbliższe obliczenie."];
   if (L?.carry) return ["warn", "Wszystko działa, ale noga carry ma kłopot", `Ostatnie obliczenie zgłosiło: ${carryTrouble(L.carry)}. Portfele liczą się normalnie.`, "nic pilnego. Jeśli kłopot powtórzy się jutro, sprawdź pobieranie danych o opłatach z Binance."];
   const cc = car?.criteria?.consistency;
-  if (cc && count(cc.last) > (count(cc.prev) ?? 0)) return ["warn", "Noga carry: zapis różni się od przeliczenia", "Ostatnie przeliczenie stawek funding nie zgadza się z tym, co już zapisano w carry_wyniki.csv.", "trzeba wyjaśnić przyczynę przed odczytem 25 grudnia, np. czy giełda poprawiła stawkę."];
+  if (cc && count(cc.last) > (count(cc.prev) ?? 0)) return ["warn", "Noga carry: zapis różni się od przeliczenia", "Ostatnie przeliczenie stawek funding nie zgadza się z tym, co już zapisano w carry_wyniki.csv.", `trzeba wyjaśnić przyczynę przed odczytem ${fullDate(NEXT_READING)}, np. czy giełda poprawiła stawkę.`];
   return ["ok", "Wszystko działa", "Dziennik liczy się sam każdej nocy i nic nie wymaga Twojej uwagi.", "nic."];
 }
 
@@ -294,7 +298,8 @@ function render(D) {
   const hero = h`<div class="hero t-${lvl}"><div class="ico">${ICON[lvl]}</div><div><h1>${title}</h1><p class="muted">${why}</p><div class="todo"><b>Co zrobić:</b><span>${todo}</span></div></div></div>`;
 
   // --- liczby na górze: sama mechanika zapisu
-  const total = dayDiff(S.r1, S.reading), since = dayDiff(S.r1, D.expected_as_of);
+  const last = dayDiff(S.r1, NEXT_READING), since = dayDiff(S.r1, D.expected_as_of);
+  const total = last == null ? null : last + 1;  // dzień odczytu też jest dniem wyniku
   const day = total == null || since == null ? null : Math.max(0, Math.min(total, since + 1));
   const comp = C.completeness, tim = C.timeliness, after = count(C.consistency.after_first_result);
   const covered = count(comp.covered), days = count(comp.days), gaps = dates(comp.missing);
@@ -304,7 +309,7 @@ function render(D) {
     <div class="kpi"><span class="l">Ostatni zapis</span><span class="v">${lastAt ? hm(lastAt) : "—"}</span><span class="s">${lastAt ? dayWord(lastAt) : "brak przebiegów"}${isDate(L?.as_of) ? `, ceny z ${short(L.as_of)}` : ""}</span></div>
     <div class="kpi"><span class="l">Dni z zapisem</span><span class="v">${show(covered)}<small> / ${show(days)}</small></span><span class="s">${holes == null ? "—" : holes > 0 ? `brakuje ${holes} ${odm(holes, "dnia", "dni", "dni")}` : "bez dziur"}</span></div>
     <div class="kpi"><span class="l">Zmiany wstecz</span><span class="v ${after ? "bad-v" : ""}">${show(after)}</span><span class="s">${after == null ? "—" : after ? `${odm(after, "zdarzenie", "zdarzenia", "zdarzeń")} do wyjaśnienia` : "stare zapisy bez zmian"}</span></div>
-    <div class="kpi"><span class="l">Dzień testu</span><span class="v">${day ?? "—"}<small> / ${total ?? "—"}</small></span><span class="s">podsumowanie ${longDate(S.reading)}</span></div>
+    <div class="kpi"><span class="l">Dzień testu</span><span class="v">${day ?? "—"}<small> / ${total ?? "—"}</small></span><span class="s">podsumowanie ${fullDate(NEXT_READING)}</span></div>
   </div>`;
 
   // --- czy wszystko działa
@@ -341,7 +346,7 @@ function render(D) {
   // --- egzamin: trzy kryteria mechaniki; dwa liczone z wielkości pozycji są ukryte
   const timeDays = count(tim.days), lateN = arr(tim.late).length, late = dates(tim.late);
   const exam = h`<div class="card">
-    <div class="progress"><div class="row"><b>Dzień ${day ?? "—"} z ${total ?? "—"}</b><span class="hint">podsumowanie ${longDate(S.reading)}</span></div><div class="bar"><i style="width:${day != null && total > 0 ? day / total * 100 : 0}%"></i></div></div>
+    <div class="progress"><div class="row"><b>Dzień ${day ?? "—"} z ${total ?? "—"}</b><span class="hint">podsumowanie ${fullDate(NEXT_READING)}</span></div><div class="bar"><i style="width:${day != null && total > 0 ? day / total * 100 : 0}%"></i></div></div>
     <div class="list">
       ${critRow("Liczył się codziennie", days ? `${show(covered)} z ${days} dni` : "—", "co najmniej 95 % dni", days && covered != null ? covered / days >= .95 : null, gaps.length ? `brakujące dni: ${shortList(gaps)}` : "")}
       ${critRow("Ceny były na czas", timeDays ? `${timeDays - lateN} z ${timeDays} dni` : "—", "co najmniej 95 % dni", timeDays ? (timeDays - lateN) / timeDays >= .95 : null, late.length ? `spóźnione dni: ${shortList(late)}` : "")}
@@ -386,7 +391,7 @@ function render(D) {
     <div><b>Trend</b><span>Moneta, która rosła przez ostatnie 4 tygodnie, dostaje zakład na wzrost; która spadała — na spadek.</span></div>
     <div><b>7 części portfela</b><span>Portfel jest podzielony na 7 kawałków, a codziennie odnawia się tylko jeden. Dzięki temu wynik nie zależy od jednego dnia tygodnia.</span></div>
     <div><b>Carry (opłata funding)</b><span>Kontrakt bez daty wygaśnięcia (kontrakt wieczysty) ma opłatę funding. Co 8 godzin jedna strona płaci ją drugiej. Zwykle płacą grający na wzrost ceny, a dostają grający na spadek. Bitcoin kupiony na giełdzie znosi zmiany jego ceny, więc z całej pozycji zostaje sama ta opłata. Opłata bywa ujemna — wtedy trzeba zapłacić, zamiast dostać.</span></div>
-    <div><b>Podsumowanie 25 grudnia</b><span>Po 3 miesiącach sprawdzamy, czy dziennik działał porządnie. Czy strategia zarabia, będzie można ocenić dopiero po dłuższym czasie.</span></div>
+    <div><b>Podsumowanie ${fullDate(NEXT_READING)}</b><span>Po 6 miesiącach sprawdzamy, czy dziennik działał porządnie. Czy strategia zarabia, będzie można ocenić dopiero po dłuższym czasie.</span></div>
   </div></details>`;
 
   const made = stamp(D.generated_at), stale = !made || (Date.now() - made) / 3600000 > 30;
@@ -394,7 +399,7 @@ function render(D) {
     ${hero}${kpis}
     <section><div class="sec-head"><h2>Czy wszystko działa?</h2><p class="hint">Cztery rzeczy, które muszą grać, żeby dziennikowi można było wierzyć.</p></div>${checksHtml}</section>
     <section><div class="sec-head"><h2>Wynik portfeli</h2><p class="hint">Ile zarobił albo stracił każdy portfel i jak głęboki był spadek.</p></div>${portfolios}</section>
-    <section><div class="sec-head"><h2>Podsumowanie 25 grudnia</h2><p class="hint">Po 3 miesiącach sprawdzamy, czy dziennik działał porządnie. Tak wygląda to dziś.</p></div>${exam}</section>
+    <section><div class="sec-head"><h2>Podsumowanie ${fullDate(NEXT_READING)}</h2><p class="hint">Po 6 miesiącach sprawdzamy, czy dziennik działał porządnie. Tak wygląda to dziś.</p></div>${exam}</section>
     <section><div class="sec-head"><h2>Co portfele trzymają</h2><p class="hint">Pozycje obu portfeli i nowe zlecenia na kolejny dzień.</p></div>${veil("Pozycje i zlecenia")}</section>
     <section><div class="sec-head"><h2>Carry — sprawdzian zapisu</h2><p class="hint">Osobna noga od 29 września: tylko zapis opłaty funding, bez wpływu na portfele.</p></div>${carrySec}</section>
     <section><div class="sec-head"><h2>Nastrój rynku</h2><p class="hint">Krótka notatka o tym, jaki był rynek każdego dnia.</p></div>${veil("Notatka o rynku")}<p class="hint">Notatka mówi też, w którą stronę szedł Bitcoin. Z tego dałoby się odgadnąć kierunek pozycji portfela, dlatego jest ukryta razem z wynikiem.</p></section>
