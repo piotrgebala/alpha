@@ -600,8 +600,9 @@ każdym przebiegu stara treść jest dokładnym początkiem nowej. Plik zapisuje
 odczytać, linia logu dostaje pole „ślad BŁĄD …” przed „historia zmieniona” (zapala kontrolę (h) strony). Bez błędu linia
 logu jest taka jak przed poprawką.
 
-**Rozmiar.** Wiersz ma około 115 bajtów, a plików z danymi jest około 700 (świece, funding i cena mark każdej monety),
-więc przebieg dopisuje około 80 kB, czyli około 30 MB rocznie. Przy alarmie dochodzi jeden wiersz na różniące się pole.
+**Rozmiar.** Wiersz `seria` ma około 130 bajtów (zmierzone w próbie na kopii, poprawka 16), a plików z danymi jest około 700
+(szacunek: świece, funding i cena mark każdej monety), więc przebieg dopisuje około 90 kB, czyli około 33 MB rocznie. Przy
+alarmie dochodzi jeden wiersz (około 95 bajtów) na każde różniące się pole.
 GitHub nie przyjmuje plików ponad 100 MB: po około trzech latach plik trzeba będzie podzielić (osobna decyzja).
 
 **Czego ślad nie powie.** Nie wskaże dnia, w którym zmieniła się wartość (tylko serię i to, czy ubył wiersz); nie
@@ -637,6 +638,53 @@ giełda nigdy nie uzupełni, będzie zgłaszana co noc, dopóki jest w pobierany
 liczy się jak brak, dni po `as_of` się nie liczą, skrócona lista w logu, pełny przebieg z dziurą w Coinbase i w spot:
 data w logu, a pliki dziennika bajt w bajt takie jak bez kontroli. Bez testu leakage: kontrola nie jest cechą i nie wchodzi
 do rachunku. **Odwrót:** usunięcie wywołania `premium_gap` z `run()`.
+
+## Poprawka 16 (2026-12-31, decyzja użytkownika z 2026-12-25): strona liczy zdarzenia, nie noce
+
+**Po co.** Zapis dziennika jest tylko do dopisywania, więc gdy dane wejściowe się zmienią, ta sama różnica między zapisem
+a danymi policzonymi od nowa pokazuje się co noc. Strona liczyła linie logu, więc jedno zdarzenie z grudnia 2026 rosło
+o jeden każdej nocy. Napis „Dziennik zmienił wcześniej zapisane liczby” mówił do tego nieprawdę: zapis się nie zmienił.
+
+**Co się zmienia (tylko strona).**
+- Licznik „Zmiany wstecz” liczy ZDARZENIA (`tools/strona_dziennika.py::zdarzenia_historii`): kolejne przebiegi z tym samym
+  licznikiem „historia zmieniona” większym od zera to jedno zdarzenie, z datą pierwszego z nich. Nowe zdarzenie zaczyna
+  inny licznik, powrót po przebiegu bez różnic albo pierwszy wynik dziennika (zdarzenia sprzed niego liczą się osobno).
+- Napis (mieszka w `docs/strona_dziennik.html`, nie w skrypcie) brzmi teraz: „Zapis dziennika jest nietknięty, różnią się
+  dane wejściowe policzone od nowa”; tak samo mówią kontrola (b), wiersz kryterium spójności i dopisek przy nocy.
+
+**Co się NIE zmienia.** Skrypt odczytu (`backtest/odczyt_dziennika.py`) i funkcje, z których korzysta (`parse_log`,
+`build_state`, `checks`): liczy linie logu po swojemu, jak dotąd. Sprawdzone na sztucznym repozytorium (92 dni, 8 linii
+z różnicami): stary i nowy kod dają ten sam wydruk i ten sam JSON, a strona pokazuje w tym samym logu 4 zdarzenia. Kontrola
+(b) zapala się i gaśnie dokładnie tak jak przedtem (test właściwości): zmienia się tylko podawana liczba.
+
+**Ograniczenie.** Log niesie sam licznik, więc dwie różne zmiany noc po nocy z tym samym licznikiem wyglądają na stronie jak
+jedna. Które to pola, mówi `slad_wejscia.csv` (poprawka 14).
+
+**Kiedy to widać.** Rutyna strony ma przypięty commit i sumę skryptu, więc zmiana pokaże się dopiero po wklejeniu nowego
+tekstu rutyny z `tools/rutyna_dziennika.md` i po publikacji strony — oba kroki robi albo zleca użytkownik.
+
+**Próba na kopii poprawek 14–16 (2026-12-31): zgodne.** Stary kod `b830e43` i nowy `b7581e3` (poprawka 16 nie zmienia kodu
+przebiegu nocnego), te same dane, bez sieci, w katalogach poza klonem dziennika, wszystkie przebiegi z kodem 0:
+- *A — dane sztuczne z testów, pusty dziennik, dwie noce po kolei:* 12 plików CSV identycznych bajt w bajt, obie linie logu
+  identyczne poza czasem, wydruk identyczny; doszedł tylko `slad_wejscia.csv`.
+- *B — kopia prawdziwego dziennika (stan po przebiegu 2026-12-29) i następna noc na świecach oraz fundingu z archiwum Binance:*
+  13 plików CSV identycznych, linia logu identyczna poza czasem, wydruk identyczny. Licznik „historia zmieniona” był duży,
+  bo premię Coinbase i grudniowy funding trzeba było podstawić; w śladzie jest dokładnie tyle wierszy `roznica`, ile wynosi
+  licznik.
+- *C — jak B, z jednym dniem usuniętym z danych Coinbase:* 13 plików CSV identycznych, w linii logu doszło tylko pole „seria
+  premii BŁĄD brak dni 1: …”, w wydruku jedna linia „UWAGA”.
+
+Kontrola przyrządu: ten sam program porównujący zgłasza różnice, gdy dostaje przebiegi na różnych danych albo plik ze
+zmienionym jednym znakiem. Czego próba nie obejmuje: prawdziwych plików `data/raw/live` z serwera (są tylko tam) i samego
+pobierania danych, którego te poprawki nie zmieniają.
+
+**Przegląd kodu** (16c, zmiana `b830e43` → poprawka 16): **Approve** — bez uwag blokujących. Przyjęte świadomie: przerwanie
+zapisu śladu w połowie wiersza wyłącza porównanie z poprzednią nocą, dopóki pliku się nie odtworzy z gita; od następnej nocy
+zgłasza to pole „ślad BŁĄD odczytu …”, a dziennik i dopisywanie śladu działają dalej.
+
+**Testy:** `tests/test_strona_dziennika.py` — przypadki zdarzeń (ta sama różnica, inny licznik, przerwa, granica pierwszego
+wyniku), test właściwości „zdarzenia nie gaszą kontroli (b)”, porównanie strony ze skryptem odczytu na tym samym logu, napisy
+strony. **Odwrót:** cofnięcie commita tej poprawki i przebudowa `tools/pulpit_clas5.py`.
 
 ## Przeniesienie na serwer (2026-09-24, decyzja użytkownika: „tak, przenosimy dziennik”)
 

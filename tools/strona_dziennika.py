@@ -867,16 +867,47 @@ def sprawdz_stan(stan: dict) -> None:
     dzieci(stan, "")
 
 
+def zdarzenia_historii(runs: list[dict], rekordy: list[dict]) -> list[dict]:
+    """Zdarzenia „historia zmieniona” dla STRONY (poprawka 16): `runs` z parsera i te same przebiegi
+    okrojone dla strony (`rekord_strony`), w kolejności linii logu.
+
+    Zapis dziennika jest tylko do dopisywania, więc ta sama różnica między zapisem a danymi policzonymi
+    od nowa pokazuje się co noc. Kolejne przebiegi z tym samym licznikiem > 0 to JEDNO zdarzenie (czas,
+    dzień cen i licznik z pierwszego z nich); nowe zaczyna inny licznik, powrót po przebiegu bez różnic
+    albo pierwszy wynik dziennika — różnica trwająca przez tę granicę liczy się po obu stronach, żeby
+    kontrola (b) nie zgasła. Log niesie sam licznik, więc dwie różne zmiany pod rząd z tym samym
+    licznikiem wyglądają jak jedna; które to pola, mówi `dziennik/slad_wejscia.csv` (poprawka 14).
+    """
+    pierwszy_wynik = next((r["ts"] for r in runs if r["res"] > 0), None)
+    zdarzenia: list[dict] = []
+    poprzednie = (0, True)
+    for run, r in zip(runs, rekordy, strict=True):
+        # bez żadnego wyniku każde zdarzenie jest sprzed pierwszego wyniku
+        przed = pierwszy_wynik is None or run["ts"] < pierwszy_wynik
+        if r["changed"] > 0 and (r["changed"], przed) != poprzednie:
+            zdarzenia.append(
+                {
+                    "ts": r["ts"],
+                    "as_of": r["as_of"],
+                    "n": r["changed"],
+                    "before_first_result": przed,
+                }
+            )
+        poprzednie = (r["changed"], przed)
+    return zdarzenia
+
+
 def stan_strony(repo: str, now: datetime) -> tuple[dict, int]:
     """Stan STRONY (format v = 2) z origin/master klonu `repo` na chwilę `now` (UTC)
     → (stan, liczba przebiegów). Sama mechanika zapisu: pola z DOZWOLONE i klucze z UKRYTE (None).
 
     Nie woła `build_state` i nie prosi gita o pliki wyniku. Z `sygnaly.csv` bierze tylko `as_of`,
     z `carry_wyniki.csv` tylko `date`, `komplet`, `rozliczenia`, z logu pola z REKORD_DOZWOLONE.
-    Kryteria mechaniki (ciągłość, terminowość, spójność) mają te same definicje co w `build_state`,
-    więc na czystych danych dają te same liczby. Różnice tylko przy złej formie: wiersz sygnałów
-    z `as_of`, które nie jest datą, jest pomijany (dziura), a przebieg z `as_of` = „inne” nie liczy
-    się do spóźnień.
+    Ciągłość i terminowość mają te same definicje co w `build_state`, więc na czystych danych dają te
+    same liczby. Różnice tylko przy złej formie: wiersz sygnałów z `as_of`, które nie jest datą, jest
+    pomijany (dziura), a przebieg z `as_of` = „inne” nie liczy się do spóźnień. Spójność strona liczy
+    w ZDARZENIACH (`zdarzenia_historii`, poprawka 16), a `build_state` — czyli skrypt odczytu —
+    po staremu, w liniach logu.
     """
     expected = (now.date() - timedelta(days=1)).isoformat()
 
@@ -892,7 +923,6 @@ def stan_strony(repo: str, now: datetime) -> tuple[dict, int]:
     # --- przebiegi.log: mechanika z rekordów parsera, na stronę idą rekordy okrojone
     runs, bad_lines = parse_log(git(repo, "show", f"{REF}:dziennik/przebiegi.log"))
     rekordy = [rekord_strony(r) for r in runs]
-    first_result_ts = next((r["ts"] for r in runs if r["res"] > 0), None)
 
     # --- sygnały: same daty as_of
     days = sorted({d for (d,) in kolumny(repo, "sygnaly.csv", "as_of") if _jest_data(d)})
@@ -912,17 +942,7 @@ def stan_strony(repo: str, now: datetime) -> tuple[dict, int]:
         for dd, r in first_run_of_day.items()
         if r["as_of"] != INNE and (date.fromisoformat(dd) - date.fromisoformat(r["as_of"])).days > 1
     ]
-    events = [
-        {
-            "ts": rekord["ts"],
-            "as_of": rekord["as_of"],
-            "n": rekord["changed"],
-            # bez żadnego wyniku każde zdarzenie jest sprzed pierwszego wyniku
-            "before_first_result": first_result_ts is None or runs[i]["ts"] < first_result_ts,
-        }
-        for i, rekord in enumerate(rekordy)
-        if rekord["changed"] > 0
-    ]
+    events = zdarzenia_historii(runs, rekordy)
 
     state = {
         "v": 2,
@@ -1075,7 +1095,10 @@ def kontrole_strony(stan: dict, rekord: str = "") -> list[str]:
         probs.append(f"(a) dane za {latest}, oczekiwane za {exp}")
     after = int(stan["criteria"]["consistency"]["after_first_result"])
     if after:
-        probs.append(f"(b) historia zmieniona po pierwszym wyniku: {after} raz(y)")
+        probs.append(
+            "(b) dane policzone od nowa różnią się od zapisu (zapis nietknięty), "
+            f"zdarzeń po pierwszym wyniku: {after}"
+        )
     # (c) obsunięcie wobec progu i „brak obsunięcia”: wyłączona decyzją z 2026-12-05 do UKRYTE_DO —
     # razem z danymi, z których korzystała (r1, x1, thresholds są w UKRYTE). Po tej dacie nie wraca sama.
     hosts = [_wydruk("health.hosts_last_day[]", h) for h in zdrowie["hosts_last_day"]]

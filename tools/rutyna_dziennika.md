@@ -11,7 +11,7 @@ ZASADY
 KROKI
 1. rm -rf alpha_dz gen_dziennik.py stan.json poprzedni_stan && git clone -q --filter=blob:none --no-checkout --shallow-since=2026-09-20 https://github.com/piotrgebala/alpha.git alpha_dz
 2. Jedno polecenie, przepisane dokładnie. Kontrolę sumy robi samo polecenie, a skrypt rusza tylko po zgodnej sumie:
-( git -C alpha_dz cat-file blob <COMMIT>:tools/strona_dziennika.py > gen_dziennik.py || exit 90; echo "b8c370f707cb75430b42e7df39a41c1540bac8849e8e434465b2f31f30d25ff7  gen_dziennik.py" | sha256sum -c --status - || exit 91; exec python3 -I gen_dziennik.py alpha_dz stan.json ); echo "KOD=$?"
+( git -C alpha_dz cat-file blob <COMMIT>:tools/strona_dziennika.py > gen_dziennik.py || exit 90; echo "8096b365f0b0794014095fdf6e01564c611d338c2e16470b616746611cfa3ab4  gen_dziennik.py" | sha256sum -c --status - || exit 91; exec python3 -I gen_dziennik.py alpha_dz stan.json ); echo "KOD=$?"
 - KOD=90 albo KOD=91: NIE aktualizuj strony. Zakończ komunikatem „UWAGA: skrypt odświeżania nie przeszedł kontroli sumy”.
 - KOD=0: przejdź do kroku 3.
 - Inny kod: NIE aktualizuj strony. Zakończ komunikatem „UWAGA: odświeżenie strony nie powiodło się: <linia „BŁĄD: …” z wydruku>”, a gdy takiej linii nie ma, „UWAGA: odświeżenie strony nie powiodło się (kod <N>)”. Innych linii błędu nie przepisuj.

@@ -1840,7 +1840,10 @@ def _stan2(**kw) -> dict:
         ),
         (
             {"criteria__consistency__after_first_result": 2},
-            ["(b) historia zmieniona po pierwszym wyniku: 2 raz(y)"],
+            [
+                "(b) dane policzone od nowa różnią się od zapisu (zapis nietknięty), "
+                "zdarzeń po pierwszym wyniku: 2"
+            ],
         ),
         (
             {"health__hosts_last_day": ["host1", "host2"]},
@@ -2152,7 +2155,8 @@ def test_d6_skrypt_w_trybie_izolowanym(tmp_path):
 @pytest.mark.parametrize("wariant", ["zdrowe", "pelne", "dziurawe"])
 def test_mechanika_strony_rowna_build_state(tmp_path, wariant):
     """Na czystych danych nowa droga daje te same liczby mechaniki co `build_state` (skrypt odczytu):
-    kryteria, zdrowie zapisu, commity, noga carry bez wyniku i pola mechaniki rekordów logu."""
+    kryteria, zdrowie zapisu, commity, noga carry bez wyniku i pola mechaniki rekordów logu. Spójność
+    też, bo w tych wariantach jedna linia z różnicą to jedno zdarzenie (poprawka 16)."""
     files, tematy = WARIANTY[wariant]
     repo = str(_repo2(tmp_path, files, tematy))
     stary, n_stary = sd.build_state(repo, NOW)
@@ -2189,6 +2193,80 @@ def test_mechanika_strony_rowna_build_state(tmp_path, wariant):
     if wariant == "dziurawe":
         assert nowy["criteria"]["completeness"]["missing"] == ["2026-09-24", "2026-09-25"]
         assert nowy["log_unparsed"] == 1 and nowy["health"]["history_events"][0]["n"] == 4
+
+
+# ------------------------------------------------------------------ poprawka 16: zdarzenia, nie noce
+def _przebiegi(pary) -> tuple[list[dict], list[dict]]:
+    """[(licznik zmian, liczba nowych wyników)] noc po nocy → (rekordy parsera, rekordy strony)."""
+    log = "".join(
+        HEAD.replace("2026-09-27T02:30", f"2026-{10 + i // 28}-{1 + i % 28:02d}T02:30").replace(
+            "wyniki +1", f"wyniki +{res}"
+        )
+        + f" | historia zmieniona: {n}\n"
+        for i, (n, res) in enumerate(pary)
+    )
+    runs, bad = sd.parse_log(log)
+    assert len(runs) == len(pary) and not bad
+    return runs, [sd.rekord_strony(r) for r in runs]
+
+
+@pytest.mark.parametrize(
+    "pary, zdarzenia",
+    [
+        ([(0, 1), (0, 1)], []),
+        ([(0, 1), (5, 1), (5, 1), (5, 1)], [(1, 5, False)]),  # ta sama różnica co noc = 1
+        ([(0, 1), (5, 1), (7, 1), (7, 1), (2, 1)], [(1, 5, False), (2, 7, False), (4, 2, False)]),
+        ([(0, 1), (5, 1), (0, 1), (5, 1)], [(1, 5, False), (3, 5, False)]),  # wróciła po przerwie
+        ([(4, 0), (4, 0), (0, 0), (0, 1)], [(0, 4, True)]),  # przed pierwszym wynikiem
+        ([(4, 0), (4, 1), (4, 1)], [(0, 4, True), (1, 4, False)]),  # trwa przez pierwszy wynik
+    ],
+    ids=["bez-roznic", "jedna-noc-w-noc", "inny-licznik", "po-przerwie", "przed", "przez-granice"],
+)
+def test_zdarzenia_historii(pary, zdarzenia):
+    runs, rekordy = _przebiegi(pary)
+    got = sd.zdarzenia_historii(runs, rekordy)
+    assert [(e["ts"], e["n"], e["before_first_result"]) for e in got] == [
+        (rekordy[i]["ts"], n, przed) for i, n, przed in zdarzenia
+    ]
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.lists(st.tuples(st.integers(0, 3), st.integers(0, 1)), min_size=1, max_size=40))
+def test_zdarzenia_nie_gasza_kontroli(pary):
+    """Zdarzeń jest najwyżej tyle, ile nocy z różnicą, a zero tylko wtedy, gdy zero jest takich nocy —
+    osobno przed i po pierwszym wyniku. Kontrola (b) świeci więc wtedy, kiedy świeciła dotąd."""
+    runs, rekordy = _przebiegi(pary)
+    got = sd.zdarzenia_historii(runs, rekordy)
+    pierwszy = next((i for i, (_, res) in enumerate(pary) if res > 0), len(pary))
+    for przed, noce in ((True, pary[:pierwszy]), (False, pary[pierwszy:])):
+        ile = sum(e["before_first_result"] is przed for e in got)
+        z_roznica = sum(n > 0 for n, _ in noce)
+        assert ile <= z_roznica and (ile == 0) == (z_roznica == 0)
+
+
+@needs_git
+def test_strona_liczy_zdarzenia_a_skrypt_odczytu_linie(tmp_path):
+    """Trzy noce tej samej różnicy: strona 1 zdarzenie, `build_state` (skrypt odczytu) 3 linie."""
+    files = dict(FILES)
+    for godz in ("03:00", "03:10", "03:20"):
+        files["przebiegi.log"] += (
+            HEAD.replace("2026-09-27T02:30", f"2026-09-27T{godz}") + " | historia zmieniona: 2\n"
+        )
+    repo = str(_repo(tmp_path, files))
+    strona, _ = sd.stan_strony(repo, NOW)
+    odczyt, _ = sd.build_state(repo, NOW)
+    assert strona["criteria"]["consistency"] == {"events": 1, "after_first_result": 1}
+    assert odczyt["criteria"]["consistency"] == {"events": 3, "after_first_result": 3}
+    assert [r["changed"] for r in strona["log_tail"]] == [r["changed"] for r in odczyt["log_tail"]]
+    sd.sprawdz_stan(strona)
+
+
+def test_napisy_strony_o_zmianach_wstecz():
+    """Strona mówi, że zapis jest nietknięty, i nigdzie nie twierdzi, że dziennik zmienił zapis."""
+    html = Path(sd.__file__).parents[1].joinpath("docs/strona_dziennik.html").read_text("utf-8")
+    assert "Zapis dziennika jest nietknięty, różnią się dane wejściowe policzone od nowa" in html
+    for stary in ("zmienił wcześniej zapisane", "dziennik zmienił coś", "zmieniono ${r.changed}"):
+        assert stary not in html
 
 
 @needs_git

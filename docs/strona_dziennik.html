@@ -212,6 +212,8 @@ const ICON = {
 };
 // Odmiana po liczebniku: odm(n, "przebieg", "przebiegi", "przebiegów") — 1 / 2–4 (też 22–24…) / 5+ i 12–14.
 const odm = (n, one, few, many) => n === 1 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? few : many;
+// Zmiany wstecz liczone zdarzeniami (poprawka 16): ta sama różnica w kolejnych nocach = jedno zdarzenie.
+const zdarzenia = n => `${n} ${odm(n, "zdarzenie", "zdarzenia", "zdarzeń")}`;
 // Kłopot nogi carry (poprawka 12) po ludzku. Przepisuje tylko nazwę wyjątku w dozwolonej formie.
 const CARRY_TROUBLE_TXT = { "spóźnione": "dane o opłatach są spóźnione", "brak pliku": "brak pliku z danymi o opłatach" };
 const carryTrouble = s => (typeof s === "string" ? s : "").split(", ").filter(Boolean).map(part => {
@@ -228,8 +230,8 @@ function verdict(D) {
   if (ageH > 30) return ["bad", `Strona nie odświeżyła się od ${Math.round(ageH)} godzin`, "Liczby poniżej mogą być nieaktualne.", "sprawdź zadanie odświeżania strony w zaplanowanych zadaniach."];
   if (!isDate(H.latest_as_of) || H.latest_as_of !== D.expected_as_of) return ["bad", `Dziennik nie policzył się za ${longDate(D.expected_as_of)}`, "Ostatnie obliczenie jest starsze, niż powinno.", "sprawdź, czy serwer działa i czy zapisuje dziennik do repo."];
   const after = count(C.consistency.after_first_result);
-  if (after == null) return ["warn", "Nie da się odczytać licznika zmian wstecz", "Nie wiadomo, czy dziennik zmienił coś, co już zapisał.", "sprawdź zadanie odświeżania strony w zaplanowanych zadaniach."];
-  if (after) return ["bad", "Dziennik zmienił wcześniej zapisane liczby", "Raz zapisane pozycje i wyniki nie powinny się zmieniać.", "trzeba znaleźć przyczynę przed odczytem 25 grudnia."];
+  if (after == null) return ["warn", "Nie da się odczytać licznika zmian wstecz", "Nie wiadomo, czy dane policzone od nowa zgadzają się z zapisem.", "sprawdź zadanie odświeżania strony w zaplanowanych zadaniach."];
+  if (after) return ["bad", "Zapis dziennika jest nietknięty, różnią się dane wejściowe policzone od nowa", `${zdarzenia(after)} od pierwszego wyniku. Ta sama różnica liczona co noc od nowa to jedno zdarzenie.`, "trzeba znaleźć przyczynę przed odczytem 25 grudnia."];
   if (arr(H.hosts_last_day).length > 1) return ["warn", "Wszystko działa, ale dziennik policzyły dwie maszyny", `${longDate(H.last_journal_date)} obliczenie zrobił i serwer, i Twój komputer.`, "nic, jeśli od następnej nocy liczy już tylko serwer."];
   if (car?.error) return ["warn", "Nie da się odczytać zapisu carry", `Plik z zapisem osobnej nogi carry ma nieoczekiwany kształt${errName(car.error)}. Reszta dziennika liczy się normalnie.`, "sprawdź plik carry_wyniki.csv i najbliższe obliczenie."];
   if (L?.carry) return ["warn", "Wszystko działa, ale noga carry ma kłopot", `Ostatnie obliczenie zgłosiło: ${carryTrouble(L.carry)}. Portfele liczą się normalnie.`, "nic pilnego. Jeśli kłopot powtórzy się jutro, sprawdź pobieranie danych o opłatach z Binance."];
@@ -301,7 +303,7 @@ function render(D) {
   const kpis = h`<div class="kpis">
     <div class="kpi"><span class="l">Ostatni zapis</span><span class="v">${lastAt ? hm(lastAt) : "—"}</span><span class="s">${lastAt ? dayWord(lastAt) : "brak przebiegów"}${isDate(L?.as_of) ? `, ceny z ${short(L.as_of)}` : ""}</span></div>
     <div class="kpi"><span class="l">Dni z zapisem</span><span class="v">${show(covered)}<small> / ${show(days)}</small></span><span class="s">${holes == null ? "—" : holes > 0 ? `brakuje ${holes} ${odm(holes, "dnia", "dni", "dni")}` : "bez dziur"}</span></div>
-    <div class="kpi"><span class="l">Zmiany wstecz</span><span class="v ${after ? "bad-v" : ""}">${show(after)}</span><span class="s">${after == null ? "—" : after ? "do wyjaśnienia" : "stare zapisy bez zmian"}</span></div>
+    <div class="kpi"><span class="l">Zmiany wstecz</span><span class="v ${after ? "bad-v" : ""}">${show(after)}</span><span class="s">${after == null ? "—" : after ? `${odm(after, "zdarzenie", "zdarzenia", "zdarzeń")} do wyjaśnienia` : "stare zapisy bez zmian"}</span></div>
     <div class="kpi"><span class="l">Dzień testu</span><span class="v">${day ?? "—"}<small> / ${total ?? "—"}</small></span><span class="s">podsumowanie ${longDate(S.reading)}</span></div>
   </div>`;
 
@@ -316,10 +318,10 @@ function render(D) {
             : `Brakuje obliczenia na cenach z ${longDate(D.expected_as_of)}. Ostatnie jest z ${longDate(H.latest_as_of)}.`],
     [srcOk ? "ok" : "warn", "Ceny z giełd są aktualne",
       srcOk ? "Binance i Coinbase dostarczyły ceny z właściwego dnia." : `Binance ma ceny do ${longDate(L?.binance)}, Coinbase do ${longDate(L?.premia)}.`],
-    [after == null ? "warn" : after ? "bad" : "ok", "Stare zapisy się nie zmieniły",
+    [after == null ? "warn" : after ? "bad" : "ok", "Dane policzone od nowa zgadzają się z zapisem",
       after == null ? "Nie da się odczytać licznika zmian."
-        : after ? `${after} ${after === 1 ? "raz" : "razy"} dziennik zmienił coś, co już zapisał. To trzeba wyjaśnić.`
-        : `Raz zapisane pozycje i wyniki zostają bez zmian, tak jak powinny.${pre.length ? ` (${pre.length} ${odm(pre.length, "zmiana", "zmiany", "zmian")}${preAt ? ` z ${longDate(warsawDay(preAt))}` : ""} ${odm(pre.length, "była", "były", "było")} jeszcze przed pierwszym wynikiem, w czasie przygotowań.)` : ""}`],
+        : after ? `Zapis jest nietknięty, ale dane wejściowe policzone od nowa dały inne liczby: ${zdarzenia(after)}. To trzeba wyjaśnić.`
+        : `Raz zapisane pozycje i wyniki zostają bez zmian, tak jak powinny.${pre.length ? ` (${zdarzenia(pre.length)}${preAt ? ` z ${longDate(warsawDay(preAt))}` : ""} ${odm(pre.length, "było", "były", "było")} jeszcze przed pierwszym wynikiem, w czasie przygotowań.)` : ""}`],
     [oneHost ? "ok" : "warn", "Liczy tylko jedna maszyna",
       oneHost ? `Ostatnio policzył: ${hostName(hosts[0])}.`
         : `${longDate(H.last_journal_date)} policzyli: ${hosts.map(hostName).join(" i ")}. Docelowo ma liczyć tylko serwer.`],
@@ -343,7 +345,7 @@ function render(D) {
     <div class="list">
       ${critRow("Liczył się codziennie", days ? `${show(covered)} z ${days} dni` : "—", "co najmniej 95 % dni", days && covered != null ? covered / days >= .95 : null, gaps.length ? `brakujące dni: ${shortList(gaps)}` : "")}
       ${critRow("Ceny były na czas", timeDays ? `${timeDays - lateN} z ${timeDays} dni` : "—", "co najmniej 95 % dni", timeDays ? (timeDays - lateN) / timeDays >= .95 : null, late.length ? `spóźnione dni: ${shortList(late)}` : "")}
-      ${critRow("Stare zapisy bez zmian", after == null ? "—" : after ? `${after} ${odm(after, "zmiana", "zmiany", "zmian")}` : "bez zmian", "zero niewyjaśnionych zmian", after == null ? null : !after)}
+      ${critRow("Dane policzone od nowa zgodne z zapisem", after == null ? "—" : after ? zdarzenia(after) : "bez zmian", "zero niewyjaśnionych zdarzeń", after == null ? null : !after)}
       <div class="it"><span><b>Zablokowane środki i ryzyko</b><span class="d">${veilText}</span></span><span class="tag info">ukryte</span></div>
     </div>
   </div>
@@ -357,7 +359,7 @@ function render(D) {
   const runs = arr(D.log_tail).filter(r => r && typeof r === "object").reverse();
   const sideNote = s => !s || isDate(s) || /^\+\d{1,6}$/.test(s) ? "" : typeof s === "string" && s.startsWith("BŁĄD") ? "błąd zapisu notatki o rynku" : "nietypowy wpis notatki o rynku";
   const note = r => [
-    count(r.changed) ? `zmieniono ${r.changed} ${odm(r.changed, "stary zapis", "stare zapisy", "starych zapisów")}` : "",
+    count(r.changed) ? `${r.changed} ${odm(r.changed, "liczba policzona od nowa różni się", "liczby policzone od nowa różnią się", "liczb policzonych od nowa różni się")} od zapisu` : "",
     sideNote(r.stan),
     r.carry ? `carry: ${carryTrouble(r.carry)}` : "",
     count(r.carry_changed) ? `carry różni się od zapisu w ${r.carry_changed} ${r.carry_changed === 1 ? "dniu" : "dniach"}` : "",
